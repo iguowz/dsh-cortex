@@ -1,0 +1,18 @@
+node_modules/
+*.log
+
+# 本地工程/内部文档（不提交：需求原文与内部设计/任务清单仅留本地）
+CLAUDE.md
+Cortex需求文档.md
+docs/
+.claude/
+
+# 星穹方舟演示产物（已归档至仓库外 .cortex-archive，防误提交）
+stellar-ark.html
+ark-modules/
+tools/merge-ark.mjs
+
+# 运行/编辑器临时文件
+*.tmp
+.DS_Store
+thumbs.db

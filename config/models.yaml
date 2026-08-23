@@ -1,0 +1,134 @@
+# Cortex 模型注册表（动态路由依据）。
+# 与内置注册表同名条目合并/覆盖；新增条目追加。
+# 字段说明：
+#   id/provider        —— provider 必须与 DSH 已注册的模型路由一致（deepseek-official / unsloth 等）
+#   tier               —— L0(工具/规则) / L1(小模型) / L2(中模型) / L3(强模型)
+#   capabilities       —— 能力标签（与节点 decompose 时声明的 capability 匹配做候选过滤）
+#   price              —— 单价（美元 / 1K tokens）；deepseek-official 按官方定价折算（2026-08-22）：
+#                        官方人民币价（api-docs.deepseek.com/zh-cn/quick_start/pricing）÷ 折算基准汇率 6.74；
+#                        官方：输入未命中 ¥1.5/M(flash·vision) ¥4.5/M(pro)、缓存命中 ¥0.05/M、输出 ¥4.5/M ¥13.5/M(pro)；
+#                        高峰时段(北京 9-12/14-18) ×2，周末全天谷价；cachedPer1k = 官方缓存命中价折算
+#   latencyP95Ms       —— 95 分位延迟（路由评分与延迟硬约束）
+#   successRate/failureRate —— 成功率（评分 S 分量）与失败率（惩罚 F 分量）
+#   defaultQuality     —— 无画像时的缺省质量
+#   profiles           —— 质量画像：{任务类型: 质量分}（predictQuality 优先使用）
+#   maxOutputTokens    —— 执行器输出上限（成本/响应长度控制）
+# 9B 档只保留 Qwen3.8-9B-GGUF（用户首选）；其余 unsloth 9B 变体由 profile 配置 excludeModels 排除。
+models:
+  - id: deepseek-v4-flash
+    provider: deepseek-official
+    tier: L1
+    status: active
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general]
+    price: { inputPer1k: 0.0002226, outputPer1k: 0.0006677, cachedPer1k: 0.0000074 }
+    latencyP95Ms: 2500
+    successRate: 0.995
+    failureRate: 0.005
+    defaultQuality: 0.75
+    maxOutputTokens: 2048
+    profiles:
+      structured_extraction: 0.86
+      classification: 0.92
+      rewrite: 0.88
+      summarization: 0.84
+      evaluation: 0.78
+      general: 0.75
+
+  - id: deepseek-v4-flash-vision-exp
+    provider: deepseek-official
+    tier: L2
+    status: active
+    # 第 71 轮：媒体维度独立标签 image_analysis（图像分析）——图片任务按能力精确过滤
+    #（此前只能近似挂 document_analysis；音视频维度 audio_video_analysis 暂无模型声明，矩阵显示为空）
+    capabilities: [extraction, structured_extraction, classification, document_analysis, image_analysis, general]
+    price: { inputPer1k: 0.0002226, outputPer1k: 0.0006677, cachedPer1k: 0.0000074 }
+    latencyP95Ms: 4000
+    successRate: 0.99
+    failureRate: 0.01
+    defaultQuality: 0.8
+    maxOutputTokens: 2048
+    profiles:
+      document_analysis: 0.87
+      extraction: 0.86
+      structured_extraction: 0.87
+      classification: 0.9
+      general: 0.8
+
+  - id: deepseek-v4-pro
+    provider: deepseek-official
+    tier: L3
+    status: active
+    capabilities: [planning, complex_reasoning, conflict_arbitration, final_review, synthesis, general]
+    price: { inputPer1k: 0.0006677, outputPer1k: 0.002003, cachedPer1k: 0.0000223 }
+    latencyP95Ms: 9000
+    successRate: 0.985
+    failureRate: 0.015
+    defaultQuality: 0.92
+    maxOutputTokens: 2048
+    profiles:
+      planning: 0.93
+      complex_reasoning: 0.94
+      conflict_arbitration: 0.95
+      final_review: 0.91
+      synthesis: 0.92
+      general: 0.92
+
+  # ── 第三方本地模型（unsloth studio，OpenAI 兼容端点 127.0.0.1:8888） ──
+  # 本地推理成本近似为算力成本（远低于云端）；质量画像可经 cortex_evaluate 运行后自动回写校准。
+  # 未在此列出的 unsloth 模型由动态发现（ctx.llm.listModels）自动纳入路由（排除列表除外）。
+  # ── 工具模型（第 60 轮：用户指定；第 83 轮：本地服务升级 Qwythos v2（mmproj 视觉）→ 网关 id 变更）──
+  - id: empero-ai/Qwythos-9B-GGUF
+    provider: unsloth
+    tier: L1
+    status: active
+    # v2 带 mmproj（多模态）：声明 image_analysis——图片任务可精确路由/偏好/预检判定为视觉模型
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general, image_analysis]
+    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+    profiles:
+      classification: 0.75
+      structured_extraction: 0.7
+      summarization: 0.66
+      rewrite: 0.68
+      general: 0.65
+
+  - id: Qwen3.8-9B-GGUF
+    provider: unsloth
+    tier: L1
+    status: active
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general]
+    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+    profiles:
+      classification: 0.78
+      structured_extraction: 0.72
+      summarization: 0.68
+      rewrite: 0.7
+      general: 0.65
+
+  - id: lmstudio-community/Qwen3.8-27B-GGUF
+    provider: unsloth
+    tier: L2
+    status: active
+    capabilities: [extraction, structured_extraction, classification, document_analysis, summarization, general]
+    price: { inputPer1k: 0.000004, outputPer1k: 0.000012, cachedPer1k: 0.0000008 }
+    latencyP95Ms: 60000
+    successRate: 0.96
+    failureRate: 0.04
+    defaultQuality: 0.74
+    maxOutputTokens: 2048
+    profiles:
+      document_analysis: 0.78
+      extraction: 0.76
+      structured_extraction: 0.77
+      classification: 0.84
+      summarization: 0.76
+      general: 0.74

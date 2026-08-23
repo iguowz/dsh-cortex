@@ -1,0 +1,20 @@
+# dsh-cortex bundle patch — applied as a profile layer when this package is
+# installed via `dsh plugin --profile <name> add dsh-cortex` (its package.json
+# declares dsh.bundle.patch, so `dsh plugin` reconciles the package into
+# dsh.profile.bundles automatically — no manual profile edits needed).
+#
+# Rows here apply before the profile's own cordis.patch.yml, so a user patch
+# with the same id overrides this config (e.g. uiEnabled: false, other
+# stateDir/modelsFile).
+#
+# stateDir / modelsFile are intentionally NOT set: the plugin uses its built-in
+# defaults (DSH_HOME/storages/cortex and the bundled config/models.yaml).
+
+- insert:
+    - id: cortex
+      name: dsh-cortex
+      config:
+        # 本地 Web 控制台默认开启（仅回环 127.0.0.1:8788；不想要时在 profile
+        # 的 cordis.patch.yml 用同 id 覆盖：config: { uiEnabled: false }）
+        uiEnabled: true
+        uiPort: 8788
