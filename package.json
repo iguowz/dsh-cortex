@@ -1,7 +1,7 @@
 {
   "name": "dsh-cortex",
   "description": "Cortex — 低成本高质量多模型递归任务编排、模型评测与智能路由平台（DSH 插件）：任务画像/策略匹配/递归拆解/动态路由/四级质量门控/批量监督/恢复引擎/预算控制/策略沉淀/KPI",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "dsh": {
     "bundle": {
