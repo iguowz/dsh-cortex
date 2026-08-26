@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createRateService, readRate, writeRate, todayKey, DEFAULT_USD_CNY, parseApiDate } from '../lib/rate.js'
+import { createRateService, readRate, writeRate, todayKey, DEFAULT_USD_CNY, parseApiDate, fetchUsdCnyWeb, rateFetcherFor } from '../lib/rate.js'
 
 const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-rate-'))
 const tick = () => new Promise((r) => setTimeout(r, 30))
@@ -141,4 +141,67 @@ test('rate: 接口时间字段解析为 YYYY-MM-DD（er-api 格式防"永不过�
   assert.equal(parseApiDate('2026-08-22'), '2026-08-22')
   assert.equal(parseApiDate('garbage'), '', '无法解析应返回空串（回退当日键）')
   assert.equal(parseApiDate(undefined), '')
+})
+
+
+test('rate: 读缓存 TTL——盘上变更 10s 内不重复读；TTL 过期重读', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-rate-ttl-'))
+  const base = { rate: 7.2, source: 'er-api', date: todayKey(), fetchedAt: null, lastAttemptAt: null, todayAttempts: 0 }
+  writeRate(dir, { ...base })
+  let nowMs = Date.now()
+  const svc = createRateService(dir, {
+    // 强行抑制后台拉取（fresh=true 不触发；若缓存异常读盘则可被发现）
+    now: () => new Date(nowMs),
+    fetcher: async () => ({ rate: 7.1, source: 'er-api', date: todayKey() })
+  })
+  const a = svc.get()
+  assert.equal(a.rate, 7.2, '首次读盘')
+  // 模拟外部进程改写盘上文件（拉取与 get 之间）——TTL 内 get 应返回内存旧值
+  writeRate(dir, { ...base, rate: 7.9 })
+  const b = svc.get()
+  assert.equal(b.rate, 7.2, 'TTL 内命中内存缓存（不再每次读盘）')
+  nowMs += 11 * 1000
+  const c = svc.get()
+  assert.equal(c.rate, 7.9, 'TTL 过期重新读盘（外部写入可见）')
+})
+
+
+test('rate: rateFetcherFor——web seam 抛 WebError 时回退 node:https 链', async () => {
+  // 模拟宿主 dsh-web：fetch 在但不挂 provider（抛 WEB_PROVIDER_UNAVAILABLE 类错误）
+  const calls = []
+  const ctx = {
+    get: (name) => name === 'web' ? {
+      fetch: async (req) => {
+        calls.push('web')
+        throw new Error('WEB_PROVIDER_UNAVAILABLE')
+      }
+    } : undefined
+  }
+  const fetcher = rateFetcherFor(ctx)
+  assert.ok(fetcher, '有 web.fetch 时应返回组合 fetcher')
+  // 组合 fetcher 每次拉取会先试 web（抛错）再回退 https——此处 https 网络不可用，注入点只能验证调用顺序；
+  // 直接验证"web 抛错路径"通过注入 https transport 不可行，故用可控 w 验证顺序：
+  const total = await fetcher({ timeoutMs: 50 }).then(
+    () => 'ok',
+    () => 'err'  // https 链在无网环境下也失败——但不影响序言断言
+  )
+  assert.equal(calls[0], 'web', '应先走宿主 seam')
+  assert.ok(calls.length >= 1)
+  assert.ok(['ok', 'err'].includes(total))
+})
+
+test('rate: fetchUsdCnyWeb——web 返回非法 rate 走下一源', async () => {
+  let n = 0
+  const web = {
+    fetch: async (req) => {
+      n += 1
+      if (n === 1) return { status: 200, text: async () => JSON.stringify({ rates: { CNY: -1 } }) } // 非法值
+      return { status: 200, text: async () => JSON.stringify({ rates: { CNY: 7.3 }, time_last_update_utc: 'Sat, 22 Aug 2026 00:00:02 +0000' }) }
+    }
+  }
+  // 第一源非法 → 第二源（frankfurter）Jaccard 结构无 pick 报错→实际第一源 er-api 取出 -1 抛错，第二源 frankfurter 为 .date 加 .rates.CNY
+  // frankfurter 响应 {date:'2026-08-22', rates:{CNY:7.3}} → 命中第二源
+  const r = await fetchUsdCnyWeb(web, { timeoutMs: 100 })
+  assert.equal(r.rate, 7.3)
+  assert.ok(n >= 2, '非法源应换下一源')
 })

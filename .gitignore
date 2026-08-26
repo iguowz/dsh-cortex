@@ -16,3 +16,8 @@ tools/merge-ark.mjs
 *.tmp
 .DS_Store
 thumbs.db
+
+# npm 发布产物（npm pack/publish 生成的 .tgz 不入库）
+*.tgz
+.npm/
+package-lock.json

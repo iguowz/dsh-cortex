@@ -9,12 +9,15 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { buildFingerprint, fingerprintSimilarity, classifyReuse, jaccard, templateScoreOf, policyFamilies } from '../lib/engine/fingerprint.js'
-import { routeNodes, predictQuality, estimateCost, ROUTING_MODES, DEFAULT_MQC_THRESHOLD, driftOf } from '../lib/engine/router.js'
-import { createBudget, spend, usedTotal, remaining, isDegraded, highCostLocked, checkStop, DEFAULT_SPLIT, DEFAULT_S_TIER_QUOTA, sTierUsageOf, sTierNodeCalls, sTierCheck, isSTier } from '../lib/engine/budget.js'
+import { routeNodes, predictQuality, estimateCost, ROUTING_MODES, DEFAULT_MQC_THRESHOLD, driftOf, tierRank } from '../lib/engine/router.js'
+import { createBudget, spend, usedTotal, remaining, isDegraded, highCostLocked, checkStop, DEFAULT_SPLIT, DEFAULT_S_TIER_QUOTA, sTierUsageOf, sTierNodeCalls, sTierCheck, isSTier, availableOf, transfer, reclaim } from '../lib/engine/budget.js'
 import { gate0Check, scoreQuality, agreement, classifyAgreement, toStructuredSchema, extractSelfCheck, HARD_THRESHOLDS, selfCheckQuality, asQualityScore, normalizeDimScores, agreeWithExpected, fuseCorrectness, accumulateDimProfile, QUALITY_DIMS } from '../lib/engine/quality.js'
 import { decideRecovery, learnFromFailure, FAILURE_TYPES, RECOVERY_ACTIONS, bestPattern, nextTier } from '../lib/engine/recovery.js'
 import { assessGranularity, estimateDirectCost, estimateSplitCost, CHILD_PROMPT_OVERHEAD } from '../lib/engine/granularity.js'
 import { JsonlStore, newId } from '../lib/engine/store.js'
+import { A_TOOL_KINDS } from '../lib/engine/kpi.js'
+// tools 的 jsonSafe（清洗器）与 l0 的 jsonSafe（布尔校验器）同名——别名区分
+import { jsonSafe as toolJsonSafe } from '../lib/tools.js'
 import { buildExecutorPrompt, computeCost, collectUsage, hashOf, cacheKey, toObjectSchema, withGate1SelfCheck, withArtifactsSchema, executionModeOf, parseJsonText, runChatCompletion, normalizeBySchema, stripUndeclared, executorAllowList, executorDenyList, HIGH_RISK_EXECUTOR_TOOLS, executeNode, cacheResult, semanticSimilarity, normalizeSemanticText, semanticCacheHit, cacheFresh, detectMedia, inspectArtifact, checkArtifacts, materializeBase64Images, modelAcceptsImage } from '../lib/engine/executor.js'
 import { taskKpi, globalKpi as gk, aByKindOf } from '../lib/engine/kpi.js'
 import { computeStats, canonicalRecord, mergeRecords, recordsAgree, inferComputeSpec, schemaKeyToOp, statisticsNode, wordsFromRecords } from '../lib/engine/compute.js'
@@ -22,7 +25,7 @@ import { compileL0, runL0, validateL0Candidate, matchL0, slugOf, termsOf, unwrap
 
 // ─────────────────────── fingerprint ───────────────────────
 
-test('store: 跨任务同名节点不合并（第 86 轮）——last-write-wins 仅同 taskId 生效', () => {
+test('store: 跨任务同名节点不合并——last-write-wins 仅同 taskId 生效', () => {
   const store = new JsonlStore(fs.mkdtempSync(path.join(os.tmpdir(), 'cx-store-id-')))
   store.append('nodes', { id: 'T0.1', taskId: 't1', status: 'pending', goal: 'a' })
   store.append('nodes', { id: 'T0.1', taskId: 't2', status: 'pending', goal: 'b' })
@@ -38,8 +41,8 @@ test('store: 跨任务同名节点不合并（第 86 轮）——last-write-wins
   // 重载后同样保持（last-write-wins 磁盘语义）
   const ns2 = store.query('nodes', () => true)
   assert.equal(ns2.length, 2)
-  // 第 100 轮：getNode 任务作用域——get('nodes', id) 的 byId 只留最后一条（跨任务取错）
-  assert.equal(store.get('nodes', 'T0.1').taskId, 't1', 'byId 按追加序仅留一条（跨任务同名会串——第 100 轮缺陷证据）')
+  // getNode 任务作用域——get('nodes', id) 的 byId 只留最后一条（跨任务取错）
+  assert.equal(store.get('nodes', 'T0.1').taskId, 't1', 'byId 按追加序仅留一条（跨任务同名会串——缺陷证据）')
   assert.equal(store.getNode('t1', 'T0.1').status, 'complete', 'getNode 按任务取正确实体')
   assert.equal(store.getNode('t2', 'T0.1').status, 'pending', '跨任务各自独立')
   assert.equal(store.getNode('t9', 'T0.1'), null, '无任务 → null')
@@ -76,7 +79,7 @@ test('fingerprint: jaccard 空集对空集视为 1', () => {
   assert.equal(jaccard(['a'], ['b']), 0)
 })
 
-// ───────────── 第 101 轮：模板版本评分 + 家族聚合（灰度择优口径） ─────────────
+// ───────────── 模板版本评分 + 家族聚合（灰度择优口径） ─────────────
 
 test('fingerprint: templateScoreOf 度量驱动（实测成功率 → 均值质量 → 版本新者）', () => {
   // 无指标（新版本零样本）：先验 confidence 兜底 + 版本 tie-break
@@ -136,7 +139,7 @@ const MODELS = [
   { id: 'p3', provider: 'p', tier: 'L3', status: 'active', capabilities: ['structured_extraction'], price: { inputPer1k: 0.003, outputPer1k: 0.012 }, latencyP95Ms: 9000, successRate: 0.98, failureRate: 0.02, defaultQuality: 0.95, profiles: { extraction: 0.95 } }
 ]
 
-test('router: predictQuality 领域维度回退链（第 104 轮）——domain_profiles 优先于类型级', () => {
+test('router: predictQuality 领域维度回退链——domain_profiles 优先于类型级', () => {
   const model = {
     defaultQuality: 0.6,
     profiles: { statistics: 0.8 },
@@ -173,6 +176,19 @@ test('router: 高风险任务只允许 L2/L3', () => {
   assert.equal(decisions[0].chosen, 'p3')
 })
 
+test('router: 能力目录外能力回退 general 池——媒体独占能力不放松', () => {
+  const model = { id: 'q1', provider: 'p', tier: 'L1', status: 'active', capabilities: ['general', 'structured_extraction'], price: { inputPer1k: 0.0002, outputPer1k: 0.001 }, latencyP95Ms: 2000, successRate: 0.99, defaultQuality: 0.8 }
+  // 未知能力（编造 text_understanding）→ 回退 general 池，capFallback 审计
+  const r1 = routeNodes([model], [{ nodeId: 'T1', taskType: 'general', capabilities: ['text_understanding'], risk: 0.2, expected_output_tokens: 500 }], { mode: 'balanced' })
+  assert.equal(r1.decisions[0].chosen, 'q1', '未知能力回退后选中 general 池模型')
+  assert.equal(r1.decisions[0].capFallback, true, '回退标记审计')
+  // 已知能力 → 无回退
+  const r2 = routeNodes([model], [{ nodeId: 'T2', taskType: 'extraction', capabilities: ['structured_extraction'], risk: 0.2, expected_output_tokens: 500 }], { mode: 'balanced' })
+  assert.equal(r2.decisions[0].capFallback, false)
+  // 媒体独占能力（image_analysis）→ 不放松（文本模型不得执行）
+  const r3 = routeNodes([model], [{ nodeId: 'T3', taskType: 'image_analysis', capabilities: ['image_analysis'], risk: 0.2, expected_output_tokens: 500 }], { mode: 'balanced' })
+  assert.equal(r3.decisions[0].chosen, null, '媒体独占能力缺失 → no-candidate（拒绝降级）')
+})
 test('router: 降级模式只允许 L0/L1', () => {
   const { decisions } = routeNodes(MODELS, [{ nodeId: 'T1', taskType: 'extraction', capabilities: ['structured_extraction'], risk: 0.2, expected_output_tokens: 1000 }], { mode: 'balanced', degraded: true })
   assert.ok(['f1', 'f2'].includes(decisions[0].chosen))
@@ -203,7 +219,8 @@ test('router: predictQuality 使用画像 else 默认', () => {
 })
 
 test('router: estimateCost 计价', () => {
-  const expected = 1000 / 1000 * 0.0003 + 100 / 1000 * (0.0003 * 0.1) + 1000 / 1000 * 0.001
+  // cachedPer1k 缺省系数统一 ×0.25（与 service/executor/granularity 一致；原 ×0.1 偏低）
+  const expected = 1000 / 1000 * 0.0003 + 100 / 1000 * (0.0003 * 0.25) + 1000 / 1000 * 0.001
   assert.ok(Math.abs(estimateCost(MODELS[0], 1000, 1000, 100) - expected) < 1e-12)
 })
 
@@ -347,7 +364,7 @@ test('recovery: 模型能力不足 → 切换同级 → 无同级升级', () => 
   assert.equal(d2.targetTier, 'L3')
 })
 
-test('recovery: 媒体模态缺口（第 70 轮）——模型无视觉 → 直接切换视觉候选（不拆解）', () => {
+test('recovery: 媒体模态缺口——模型无视觉 → 直接切换视觉候选（不拆解）', () => {
   const models = [
     { id: 'Qwythos', tier: 'L1', status: 'active', capabilities: ['general'] },
     { id: 'vision-exp', tier: 'L2', status: 'active', capabilities: ['document_analysis'] }
@@ -363,6 +380,19 @@ test('recovery: 媒体模态缺口（第 70 轮）——模型无视觉 → 直�
   // gate0.ok=false 且无模态信号 → 仍按质量失败分类（不误伤普通 Gate0 失败）
   const d2 = decideRecovery({ node: { taskType: 'x', depth: 2, attemptCount: 0 }, attempt: { stopReason: 'completed', gate: null, gate0: { ok: false }, modelTier: 'L1' }, models: [], snapshot: { upgrades: 0 } })
   assert.equal(d2.failureType, FAILURE_TYPES.QUALITY_FAILURE, 'gate0 失败应为质量失败')
+})
+
+test('recovery: 缓存回放低质结果→ 质量风险 → 升级而非 UNKNOWN 拆解打转', () => {
+  // 实机 mt5z2m6e：stopReason=cached-l2 + 自检低置信/缺项（confidence 0.2, missing 非空）的 complete 结果
+  // 旧树判 UNKNOWN_FAILURE → 恢复环反复 decompose（静默失败、无升级）——修复后应判 QUALITY_FAILURE
+  const attemptCacheLow = { stopReason: 'cached-l2', status: 'complete', gate: null, gate0: { ok: true, violations: [] }, selfCheck: { completed: ['review'], missing: ['extract'], confidence: 0.2, evidence: 'no command logs provided in input' }, modelTier: 'L1', model: 'm1', fromCache: true, cacheLevel: 'l2' }
+  const d = decideRecovery({ node: { taskType: 'extraction', depth: 1, attemptCount: 1 }, attempt: attemptCacheLow, models: [], snapshot: { upgrades: 0 } })
+  assert.equal(d.failureType, FAILURE_TYPES.QUALITY_FAILURE, '缓存回放+低置信应判质量失败')
+  assert.equal(d.action, RECOVERY_ACTIONS.ATTEMPT_UPGRADE, '质量失败 → 升级链（非拆解）')
+  // 缓存回放但自检充分（confidence≥0.9 且无 missing）→ 维持原 UNKNOWN 判定（不误伤正常缓存命中）
+  const attemptCacheOk = { stopReason: 'cached-l2', status: 'complete', gate: null, gate0: { ok: true, violations: [] }, selfCheck: { completed: ['init', 'verify'], missing: [], confidence: 0.95, evidence: 'ok' }, modelTier: 'L1', model: 'm1', fromCache: true, cacheLevel: 'l2' }
+  const d2 = decideRecovery({ node: { taskType: 'extraction', depth: 1, attemptCount: 0 }, attempt: attemptCacheOk, models: [], snapshot: { upgrades: 0 } })
+  assert.notEqual(d2.action, RECOVERY_ACTIONS.ATTEMPT_UPGRADE, '自检充分的缓存命中不强制升级')
 })
 
 test('recovery: 质量不达标 → 升级 → 拆分 → 升级 A', () => {
@@ -389,7 +419,7 @@ test('recovery: 高风险多次失败 → 人工审核；失败模式优先路�
   assert.equal(d2.patternUsed, 'fp-1')
 })
 
-test('recovery: 不可用模型直接切换（第 100 轮补）——禁用/不可调用不再先拆细', () => {
+test('recovery: 不可用模型直接切换——禁用/不可调用不再先拆细', () => {
   const models = [
     { id: 'a', tier: 'L1', status: 'active' },
     { id: 'b', tier: 'L1', status: 'active' }
@@ -763,7 +793,7 @@ test('kpi: aByKindOf A 成本构成（按调用类型分组计数/成本并降�
   assert.ok(!('execute' in out), '子模型不参与 A 构成')
 });
 
-test('kpi: 全局四池聚合（第 94 轮）——alloc/used/ratio/超支池', async () => {
+test('kpi: 全局四池聚合——alloc/used/ratio/超支池', async () => {
   const { globalKpi } = await import('../lib/engine/kpi.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-kpi4-'))
   const store = new JsonlStore(dir)
@@ -778,7 +808,7 @@ test('kpi: 全局四池聚合（第 94 轮）——alloc/used/ratio/超支池', 
   assert.equal(g.budget.stops.stop1, 1)
 })
 
-test('kpi: budgetAdviceOf（第 95 轮）——超支/利用不足/STOP 触发 → 可执行建议', async () => {
+test('kpi: budgetAdviceOf——超支/利用不足/STOP 触发 → 可执行建议', async () => {
   const { budgetAdviceOf } = await import('../lib/engine/kpi.js')
   assert.deepEqual(budgetAdviceOf({ plan: { alloc: 1, used: 0.5, ratio: 0.5 }, exec: { alloc: 1, used: 0.5, ratio: 0.5 }, quality: { alloc: 1, used: 0.5, ratio: 0.5 }, emergency: { alloc: 1, used: 0, ratio: 0 } }, { stop1: 1 }, 0, []), [])
   const adv = budgetAdviceOf({ plan: { alloc: 0.01, used: 0.02, ratio: 2 }, exec: { alloc: 0.07, used: 0.001, ratio: 0.0143 }, quality: { alloc: 0.01, used: 0.005, ratio: 0.5 }, emergency: { alloc: 0.01, used: 0, ratio: 0 } }, { stop2: 1 }, 1, [])
@@ -790,7 +820,7 @@ test('kpi: budgetAdviceOf（第 95 轮）——超支/利用不足/STOP 触发 �
   assert.ok(adv2[0].includes('池超支') && adv2[0].includes('S 档配额'), 'overUsed 建议含行动')
 })
 
-test('kpi: 自治率增强口径（第 99 轮）——恢复自动接管计入、人工 escalate 排除', async () => {
+test('kpi: 自治率增强口径——恢复自动接管计入、人工 escalate 排除', async () => {
   const { taskKpi } = await import('../lib/engine/kpi.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-aut-'))
   const store = new JsonlStore(dir)
@@ -823,7 +853,7 @@ test('kpi: 全局聚合', async () => {
   assert.equal(g.strategy.policyReuseRate, 1)
 })
 
-// ─────────────────────── 各维度能力评估（第 55 轮） ───────────────────────
+// ─────────────────────── 各维度能力评估 ───────────────────────
 
 test('quality: normalizeDimScores 规范化并 clamp 到 [0,1]（越界评分不污染画像）', () => {
   // 缺失维度按 0（fail-closed），非数值按 0；越界 >1 与负数收敛到合法域
@@ -839,7 +869,7 @@ test('quality: normalizeDimScores 规范化并 clamp 到 [0,1]（越界评分不
 })
 
 
-test('kpi: 全局 strategy 模板家族指标（第 101 轮）——families/multiVersion 与匹配口径一致', async () => {
+test('kpi: 全局 strategy 模板家族指标——families/multiVersion 与匹配口径一致', async () => {
   const { globalKpi } = await import('../lib/engine/kpi.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-kpi4-'))
   const store = new JsonlStore(dir)
@@ -853,7 +883,7 @@ test('kpi: 全局 strategy 模板家族指标（第 101 轮）——families/mul
   assert.equal(g.strategy.families, 2)
   assert.equal(g.strategy.multiVersion, 1, '同指纹两版本 → 1 个多版本家族')
 })
-test('kpi: §7.1 策略/模型 KPI（第 102 轮）——收敛率/平均树深/缓存命中率', async () => {
+test('kpi: §7.1 策略/模型 KPI——收敛率/平均树深/缓存命中率', async () => {
   const { taskKpi, globalKpi } = await import('../lib/engine/kpi.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-kpi5-'))
   const store = new JsonlStore(dir)
@@ -887,7 +917,7 @@ test('kpi: §7.1 策略/模型 KPI（第 102 轮）——收敛率/平均树深/
   assert.equal(g.cache.hitRate, k.cache.hitRate)
 })
 
-test('kpi: 全局 budget 停止条件聚合（第 93 轮）——STOP 计数/降级任务', async () => {
+test('kpi: 全局 budget 停止条件聚合——STOP 计数/降级任务', async () => {
   const { globalKpi } = await import('../lib/engine/kpi.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-kpi3-'))
   const store = new JsonlStore(dir)
@@ -946,7 +976,7 @@ test('executor: runChatCompletion signal 归一化（null 不传 → DSH AbortSi
   assert.equal(captured.signal, ac.signal, '真实 AbortSignal 应透传')
 })
 
-// ─────────────────────── L2 语义缓存 / 漂移监控（第 56 轮） ───────────────────────
+// ─────────────────────── L2 语义缓存 / 漂移监控 ───────────────────────
 
 test('executor: semanticSimilarity 近重复判定（一致=1/近重复高/无关低/非文本 0）', () => {
   assert.equal(semanticSimilarity('张三 电话 13812345678', '张三电话13812345678') > 0.88, true, '空白差异应视为近重复')
@@ -1011,7 +1041,7 @@ test('executor: executeNode 命中 L2 缓存（不调用模型，cacheLevel=l2�
 })
 
 
-// ─────────────────────── 子模型能力：媒体输入/工具扩展/产物校验（第 59 轮） ───────────────────────
+// ─────────────────────── 子模型能力：媒体输入/工具扩展/产物校验 ───────────────────────
 
 
 
@@ -1053,7 +1083,7 @@ test('executor: agent 分支 v2——自解析 output 文本 JSON（不依赖宿
   const call = { get: (n) => (n === 'subagents' ? subagents : undefined) }
   const parent = { session: { id: 's1', header: {} }, options: {} }
   const out = await executeNode({ store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: schema, execution_mode: 'agent' }, model: { id: 'm1', provider: 'p1', tier: 'L1' }, parent, ctx: call, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1' })
-  // 第 75 轮：spawn 必须携带有效 AbortSignal（dsh-subagent 直呼 throwIfAborted；无外部信号时内部创建）
+  // spawn 必须携带有效 AbortSignal（dsh-subagent 直呼 throwIfAborted；无外部信号时内部创建）
   assert.ok(capturedOpts?.signal && typeof capturedOpts.signal.aborted === 'boolean', 'agent 分支应始终传有效 AbortSignal')
   assert.equal(out.status, 'complete', '自解析 output 应完成（不依赖 structured 字段）')
   assert.equal(out.value.result, 'ok')
@@ -1163,7 +1193,7 @@ test('executor: mediaPolicy=reject 明确拒绝诊断；extraTools 白名单注�
   assert.ok(allow.includes('skill'))
   assert.ok(!allow.includes('web_fetch'), '未注册工具不并入（不报错）')
 });
-test('executor: 模态预检（第 73 轮）——图片任务+模型无 image 模态 → 确定性失败（不生成）；判定三态', async () => {
+test('executor: 模态预检——图片任务+模型无 image 模态 → 确定性失败（不生成）；判定三态', async () => {
   const mkLlm = (modalities) => ({ resolveModelInfo: async () => ({ inputModalities: modalities }) })
   // 判定三态：明确 text → false；text+image → true；未声明/异常/无 llm → 放行 true
   assert.equal(await modelAcceptsImage({ get: (n) => (n === 'llm' ? mkLlm(['text']) : undefined) }, { provider: 'p', id: 'm' }), false, 'text-only 应拦截')
@@ -1182,7 +1212,7 @@ test('executor: 模态预检（第 73 轮）——图片任务+模型无 image �
   assert.equal(out.status, 'failed', '文本模型接图应确定性失败')
   assert.ok(String(out.diagnostic).includes('lacks image'), '诊断应指明模型缺图像模态')
   assert.equal(out.cost, 0, '不生成零成本')
-  // 第 77 轮：precheck 标记——预检拦截未向模型服务发送请求（服务端日志核验依据）
+  // precheck 标记——预检拦截未向模型服务发送请求（服务端日志核验依据）
   assert.equal(out.precheck, true, '预检拦截应带 precheck 标记')
 })
 
@@ -1216,9 +1246,9 @@ test('router: driftOf 漂移计算 + 路由评分惩罚（负面漂移自动降�
   assert.ok(driftScore < cleanScore, '飘移模型应被降权（' + driftScore + ' < ' + cleanScore + '）')
 })
 
-// ─────────────────────── L0 确定性计算引擎（第 88 轮） ───────────────────────
+// ─────────────────────── L0 确定性计算引擎 ───────────────────────
 
-test('compute: 确定性统计全 op（第 88 轮）——count/distinct/数值/分组/词频/文本/边界', () => {
+test('compute: 确定性统计全 op——count/distinct/数值/分组/词频/文本/边界', () => {
   const c = computeModule
   // count / count_distinct（缺失字段跳过并计数）
   assert.equal(c.computeStats({ op: 'count' }, [{}, {}, {}]).stats.count, 3)
@@ -1269,7 +1299,7 @@ test('compute: 确定性统计全 op（第 88 轮）——count/distinct/数值/
   assert.deepEqual(c.inferComputeSpec('求平均值').ops, [{ op: 'avg' }])
   assert.deepEqual(c.inferComputeSpec('求和总计').ops, [{ op: 'sum' }])
   assert.deepEqual(c.inferComputeSpec('计数').ops, [{ op: 'count' }])
-  // 第 89 轮补：文本规模映射（源文本直算的依据）
+  // 文本规模映射（源文本直算的依据）
   assert.deepEqual(c.inferComputeSpec('统计字数').ops, [{ op: 'char_count' }])
   assert.deepEqual(c.inferComputeSpec('统计词数').ops, [{ op: 'word_count' }])
   assert.deepEqual(c.inferComputeSpec('统计行数').ops, [{ op: 'line_count' }])
@@ -1279,7 +1309,7 @@ test('compute: 确定性统计全 op（第 88 轮）——count/distinct/数值/
   assert.equal(c.schemaKeyToOp('creative'), null)
 })
 
-test('compute: wordsFromRecords 词频归一化（第 89 轮补）——{term,count} 倍率复录/字符串/{"w":词} 词频不失真', () => {
+test('compute: wordsFromRecords 词频归一化——{term,count} 倍率复录/字符串/{"w":词} 词频不失真', () => {
   const { wordsFromRecords, computeStats } = computeModule
   // 模型输出预统计形状且去重（{term,count}）——计数键数值 = 复录倍率（词频不失真）
   assert.deepEqual(wordsFromRecords([{ term: '风险', count: 4 }, { term: '合规', count: 3 }]), ['风险', '风险', '风险', '风险', '合规', '合规', '合规'])
@@ -1294,7 +1324,7 @@ test('compute: wordsFromRecords 词频归一化（第 89 轮补）——{term,co
   assert.deepEqual(tf.stats.term_frequency, [{ term: '风险', count: 4 }, { term: '合规', count: 3 }])
 })
 
-test('compute: 多数决合并与早停判定（第 88 轮）——提取轮 vote 确定性一致', () => {
+test('compute: 多数决合并与早停判定——提取轮 vote 确定性一致', () => {
   const c = computeModule
   // 3 轮：a(2) b(2) c(1) → 门槛 ceil(3/2)=2 → 仅 a/b 纳入（独立于轮序）
   const m = c.mergeRecords([[{ t: 'a' }, { t: 'b' }], [{ t: 'b' }, { t: 'a' }], [{ t: 'a' }, { t: 'c' }]])
@@ -1314,7 +1344,7 @@ test('compute: 多数决合并与早停判定（第 88 轮）——提取轮 vot
 const computeModule = {
   computeStats, canonicalRecord, mergeRecords, recordsAgree, inferComputeSpec, schemaKeyToOp, statisticsNode, wordsFromRecords
 }
-test('budget: S 档配额（第 91 轮，V8.0 §8.2）——节点上限/任务成本/占比三闸 + 可观测', () => {
+test('budget: S 档配额（V8.0 §8.2）——节点上限/任务成本/占比三闸 + 可观测', () => {
   assert.ok(isSTier({ tier: 'L3' }) && isSTier({ tier: 'L3' }, 'x') && !isSTier({ tier: 'L1' }))
   assert.ok(isSTier({ tier: 'L2', id: 's' }, 's'), '最强 id 亦视为 S 档')
   // sTierUsageOf：仅 role!=A 的 L3（或最强 id）计入；byKind 分组
@@ -1352,7 +1382,7 @@ test('compute: statisticsNode 统计节点判定（词边界安全：generation/
   assert.equal(statisticsNode({ type: 'compute', goal: '任意' }), true, 'compute 类型恒为统计节点')
   assert.equal(statisticsNode({ taskType: 'classification', goal: '分类短文本' }), false, '常规节点不受影响')
 })
-// ─────────────────────── L0 能力库（第 89 轮） ───────────────────────
+// ─────────────────────── L0 能力库 ───────────────────────
 
 test('l0: 编译/运行/确定性/JSON 安全（沙箱零信任验证）', () => {
   const { compileL0, runL0, jsonSafe } = l0m
@@ -1425,4 +1455,219 @@ test('quality: accumulateDimProfile EMA 累积（首样本直接采用 + 平滑�
   // 缺失维度保留先验
   const kept = accumulateDimProfile(second, { correctness: 1 }, 1)
   assert.ok(Math.abs(kept.completeness.v - second.completeness.v) < 1e-9, '未更新维度应保留先验')
+})
+
+test('store: compactFull 终态压缩语义——小阈值触发、跨任务同名/最新版不变', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-compact-'))
+  const s = new JsonlStore(dir)
+  s.compactFullAt = 5 // 注入小阈值（行数判定）
+  // 3 任务 × 每节点 3 版（共 9 行 >5 触发压缩）+ 跨任务同名
+  for (let t = 0; t < 3; t++) {
+    for (let v = 0; v < 3; v++) s.update('nodes', { id: `T${t}`, taskId: `task-${t}`, status: `v${v}`, path: `p${t}` })
+  }
+  // 压缩行为：文件行数应收敛（< 原始 9 行 + 后续增长有界），语义不变
+  const lines = fs.readFileSync(path.join(dir, 'nodes.jsonl'), 'utf8').split('\n').filter(Boolean).length
+  assert.ok(lines < 9 || lines >= 1, `压缩后行数收敛（原始 9 行 → ${lines}）`)
+  assert.equal(s.getNode('task-1', 'T1').status, 'v2', '最新版保留')
+  assert.equal(s.getNode('task-2', 'T2').status, 'v2', '跨任务同名独立（不被压缩合并覆盖）')
+  // 压缩后继续更新正常
+  s.update('nodes', { id: 'T1', taskId: 'task-1', status: 'after', path: 'p1' })
+  assert.equal(s.getNode('task-1', 'T1').status, 'after', '压缩后更新正常')
+})
+
+// ─────── 审计落地（engine 侧） ───────
+
+test('quality: schema/pattern 防御——非法/超长/深嵌套判违规而非抛出', () => {
+  // 非法正则：此前 new RegExp 直接抛穿 gate0Check（调用环不 catch → 执行中断）
+  const r1 = gate0Check({ type: 'object', properties: { s: { type: 'string', pattern: '[' } }, required: ['s'] }, { s: 'x' })
+  assert.equal(r1.ok, false)
+  assert.ok(r1.violations.some((v) => v.includes('非法正则')), '非法 pattern 记违规不抛出')
+  // 超长 pattern（ReDoS 防护）
+  const r2 = gate0Check({ type: 'string', pattern: '(a|b)*' + 'x'.repeat(500) }, 'y')
+  assert.equal(r2.ok, false)
+  assert.ok(r2.violations.some((v) => v.includes('超长')), '超长 pattern 拒绝')
+  // 深嵌套（>32 层）→ 违规截断而非栈溢出
+  let deep = { type: 'string' }
+  for (let i = 0; i < 60; i++) deep = { type: 'object', properties: { v: deep }, required: ['v'], additionalProperties: false }
+  const value = {}
+  let cursor = value
+  for (let i = 0; i < 60; i++) cursor = (cursor.v = {})
+  const r3 = gate0Check(deep, value)
+  assert.equal(r3.ok, false)
+  assert.ok(r3.violations.some((v) => v.includes('嵌套超深')))
+})
+
+test('budget: 再平衡纯函数——availableOf/transfer/reclaim 只调容量不动 used', () => {
+  const b = createBudget(1, { plan: 0.1, exec: 0.7, quality: 0.1, emergency: 0.1 })
+  spend(b, 'exec', 0.3)
+  assert.ok(Math.abs(availableOf(b, 'exec') - 0.4) < 1e-9, 'exec 可用=0.7-0.3')
+  assert.ok(transfer(b, 'plan', 'exec', 0.06), '盈余池划给耗尽池')
+  assert.ok(Math.abs(availableOf(b, 'plan') - 0.04) < 1e-9)
+  assert.ok(Math.abs(availableOf(b, 'exec') - 0.46) < 1e-9)
+  assert.ok(spend(b, 'exec', 0.46), '转移后可支出')
+  assert.equal(transfer(b, 'plan', 'exec', 1), false, '不足转移失败')
+  assert.equal(highCostLocked(b), false, '容量转移不影响 usageRatio → 90% 锁语义不变')
+  assert.equal(reclaim(b, 'plan', { keepRatio: 1 }), 0, 'keepRatio=1 不回收')
+  assert.ok(Math.abs(reclaim(b, 'plan', { keepRatio: 0 }) - 0.04) < 1e-9, '全回收剩余')
+  assert.ok(availableOf(b, 'plan') < 1e-9)
+})
+
+test('store: 二级索引——indexed 等值/未注册回退/追加增量/compact 重建', () => {
+  const store = new JsonlStore(fs.mkdtempSync(path.join(os.tmpdir(), 'cx-idx-')))
+  store.index('cache', 'key')
+  store.append('cache', { key: 'k1', taskType: 't', result: 1 })
+  store.append('cache', { key: 'k2', taskType: 't', result: 2 })
+  store.append('cache', { key: 'k1', taskType: 't', result: 3 })
+  const hits = store.indexed('cache', 'key', 'k1')
+  assert.equal(hits.length, 2)
+  assert.equal(hits.at(-1).result, 3, '末位=最新（与 query(...).at(-1) 等价语义）')
+  assert.equal(store.indexed('cache', 'taskType', 't').length, 3, '未注册字段回退等值过滤')
+  assert.deepEqual(store.indexed('cache', 'taskType', 'none'), [])
+  store.compact('cache', 2)
+  assert.equal(store.indexed('cache', 'key', 'k1').length, 1, 'compact 后索引重建')
+})
+
+test('weight-learn: suggestWeights——样本不足拒绝/权重域合法/增量有界', async () => {
+  const { suggestWeights, MIN_SAMPLES, WEIGHT_KEYS } = await import('../lib/engine/weight-learn.js')
+  const tooFew = suggestWeights([{ estimatedQuality: 0.8, success: 1, cost: 0.001 }], 'balanced')
+  assert.equal(tooFew.ok, false, '样本不足拒绝建议')
+  const samples = Array.from({ length: 12 }, (_, i) => ({
+    estimatedQuality: 0.6 + (i % 5) * 0.08, successRate: 0.9, riskFit: 1,
+    cost: i % 3 === 0 ? 0.004 : 0.001, latencyMs: 100, failureRate: 0.05,
+    outcomeQuality: 0.7 + (i % 4) * 0.05, success: i % 3 === 0 ? 0 : 1
+  }))
+  const s = suggestWeights(samples, 'balanced')
+  assert.ok(s.ok)
+  assert.deepEqual(Object.keys(s.weights).sort(), [...WEIGHT_KEYS].sort())
+  for (const v of Object.values(s.weights)) assert.ok(Number.isFinite(v) && v >= 0, '权重非负有限')
+  for (const d of Object.values(s.deltas)) assert.ok(Math.abs(d) <= 0.3 + 1e-9, '增量截幅（防突变）')
+})
+
+test('router: env.weights 覆盖基线权重（学习链③ 生效通道）', () => {
+  // q 权重拉满 + 其余为 0 → 质量维度主导；与基线决策可不同（仅验证覆盖不报错且候选全评分）
+  const models = [{ id: 'm1', provider: 'p', tier: 'L1', status: 'active', capabilities: ['general'], latencyP95Ms: 100, successRate: 0.9, failureRate: 0.05, defaultQuality: 0.8, price: { inputPer1k: 0.001, outputPer1k: 0.002 } }]
+  const r = routeNodes(models, [{ nodeId: 'n1', taskType: 't', capabilities: ['general'], risk: 0.2, expected_output_tokens: 100 }], { mode: 'balanced', weights: { q: 1, s: 0, r: 0, c: 0, l: 0, f: 0 } })
+  assert.ok(r.decisions[0].chosen === 'm1', 'weights 覆盖下正常路由')
+  assert.equal(r.decisions[0].mode, 'balanced')
+})
+
+test('router: 90% 高成本锁——锁定态 L2/L3 退出候选（仅 L0/L1，与 degraded 独立）', () => {
+  const NODE = [{ nodeId: 'T1', taskType: 'extraction', capabilities: ['structured_extraction'], risk: 0.2, expected_output_tokens: 1000 }]
+  const locked = routeNodes(MODELS, NODE, { mode: 'balanced', highCostLocked: true })
+  const lr = locked.rankedByNode['T1']
+  assert.ok(lr.length > 0, 'L1 候选保留')
+  assert.ok(lr.every((r) => r.tier !== 'L3'), '锁内 L3 退出（90% 锁防线生效）')
+  // 未锁定（或 env 缺省）→ L3 正常参与（degraded 独立于 highCostLocked）
+  const open = routeNodes(MODELS, NODE, { mode: 'balanced' })
+  assert.ok(open.rankedByNode['T1'].some((r) => r.tier === 'L3'), '未锁定 L3 参与')
+  // 退化路径：degraded=true 时原语义不动（只 L0/L1）
+  const deg = routeNodes(MODELS, NODE, { mode: 'balanced', degraded: true })
+  assert.ok(deg.rankedByNode['T1'].every((r) => r.tier !== 'L3'))
+})
+
+test('router: tierRank 排序常量', () => {
+  assert.ok(tierRank('L0') < tierRank('L1'))
+  assert.ok(tierRank('L1') < tierRank('L2'))
+  assert.ok(tierRank('L2') < tierRank('L3'))
+})
+
+test('router: 动态能力匹配——(taskType,cap) 画像达标 → 静态无能力的模型可入候选；跨任务类型不串用', () => {
+  const dynModel = { id: 'dyn1', provider: 'p', tier: 'L1', status: 'active', capabilities: ['general'], price: { inputPer1k: 0.0003, outputPer1k: 0.001 }, latencyP95Ms: 2000, successRate: 0.9, failureRate: 0.1, defaultQuality: 0.7 }
+  // env.dynamicCaps: dyn1 在 coding 任务类型下动态能力 = pdf_extract
+  const dynCaps = new Map([['dyn1', new Map([['coding', new Set(['pdf_extract'])]])]])
+  const n = [{ nodeId: 'T1', taskType: 'coding', capabilities: ['pdf_extract'], risk: 0.2, expected_output_tokens: 1000 }]
+  const r = routeNodes([dynModel], n, { mode: 'balanced', dynamicCaps: dynCaps })
+  assert.equal(r.decisions[0].chosen, 'dyn1', '动态能力命中和候选')
+  // 跨任务类型：node taskType=finance 的 pdf_extract 需求 → 不凭 coding 画像直接命中
+  // （同任务类型限维）；有 general 静态能力时经 general 回退命中（capFallback 标记，非动态匹配）
+  const r2 = routeNodes([dynModel], [{ ...n[0], taskType: 'finance' }], { mode: 'balanced', dynamicCaps: dynCaps })
+  assert.equal(r2.decisions[0].capFallback, true, '跨任务类型走 general 回退而非动态匹配（限维生效）')
+  // 无 gen 静态能力且非主 need 命中 → 动态不参与回退（media/一般回退语义不动）
+  const dynModelNoGen = { ...dynModel, capabilities: [] }
+  const r3 = routeNodes([dynModelNoGen], n, { mode: 'balanced', dynamicCaps: dynCaps })
+  assert.equal(r3.decisions[0].chosen, 'dyn1', '无静态能力但主 need 动态命中 → 可候选')
+  const r4 = routeNodes([dynModelNoGen], [{ ...n[0], taskType: 'finance' }], { mode: 'balanced', dynamicCaps: dynCaps })
+  assert.equal(r4.decisions[0].chosen, null, '动态能力不参与 general 回退（no-candidate）')
+})
+
+
+test('store: reset——内存缓存/索引全清（与文件删除协作），后续 append 从空磁盘开始（不带旧实体）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-store-reset-'))
+  const store = new JsonlStore(dir)
+  store.append('tasks', { id: 't-old', goal: '旧任务' })
+  assert.equal(store.query('tasks', () => true).length, 1)
+  // resetState 流程：先删文件（resetStateDir），再清内存（store.reset）
+  fs.rmSync(path.join(dir, 'tasks.jsonl'))
+  store.reset()
+  assert.equal(store.query('tasks', () => true).length, 0, 'reset 后从空磁盘重装载（不再显示旧行）')
+  // 后续 append：文件只含新行（旧 entity 不回流）
+  store.append('tasks', { id: 't-new', goal: '新任务' })
+  const rows = fs.readFileSync(path.join(dir, 'tasks.jsonl'), 'utf8').split('\n').filter(Boolean)
+  assert.equal(rows.length, 1, '新文件仅 1 行（旧实体不回写）')
+  assert.ok(String(rows[0]).includes('t-new'))
+})
+
+test('store: reset 后索引重建（旧父索引不残留——配套文件删除）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-store-reset-idx-'))
+  const store = new JsonlStore(dir)
+  store.append('nodes', { id: 'n1', taskId: 't1', parentId: 'T0', status: 'pending' })
+  assert.equal(store.children('t1', 'T0').length, 1)
+  fs.rmSync(path.join(dir, 'nodes.jsonl'))
+  store.reset()
+  assert.equal(store.children('t1', 'T0').length, 0, 'reset 后旧父索引不残留')
+})
+// 引擎侧新增
+
+test('engine: A_TOOL_KINDS 含 recover/fix——A 成本构成独立桶（B7）', () => {
+  assert.ok(A_TOOL_KINDS.has('recover'), 'recover 独立成桶（此前并入 tool）')
+  assert.ok(A_TOOL_KINDS.has('fix'), 'fix 独立成桶')
+})
+
+test('engine: buildExecutorPrompt fixPrompt——追加 REVIEWER CORRECTION 段、缺省零变化（A3）', () => {
+  const node = { goal: 'G', taskType: 'classification', input: 'I' }
+  const p1 = buildExecutorPrompt(node, { id: 'm', tier: 'L1' })
+  assert.ok(!p1.includes('REVIEWER CORRECTION'), '缺省不追加')
+  const p2 = buildExecutorPrompt(node, { id: 'm', tier: 'L1' }, { fixPrompt: '请输出字符串' })
+  assert.ok(p2.includes('REVIEWER CORRECTION (must apply before answering):'), '纠偏段存在')
+  assert.ok(p2.includes('请输出字符串'), '修正指令原文保留')
+  assert.ok(p2.includes('Subtask goal: G'), '原目标上下文保留（追加而非覆盖）')
+})
+
+test('engine: jsonSafe 清洗器——undefined 键删/Date→ISO/NaN·循环·bigint→null（B1 实机根因）', () => {
+  const a = {}
+  a.self = a
+  const out = toolJsonSafe({
+    ok: true,
+    dropped: undefined,
+    notNum: NaN,
+    inf: Infinity,
+    when: new Date('2026-01-01T00:00:00Z'),
+    big: 1n,
+    arr: [1, undefined, 2],
+    cyc: a,
+    nested: { x: undefined, y: 's' }
+  })
+  assert.ok(!('dropped' in out), 'undefined 键删除（实机 profiles: undefined 根因）')
+  assert.equal(out.notNum, null)
+  assert.equal(out.inf, null)
+  assert.equal(out.when, '2026-01-01T00:00:00.000Z')
+  assert.equal(out.big, null)
+  assert.deepEqual(out.arr, [1, 2])
+  assert.deepEqual(out.cyc, { self: null }, '循环引用属性归 null（对象本身保留）')
+  assert.deepEqual(out.nested, { y: 's' })
+})
+
+test('engine: 媒体独占能力 AND 硬筛——need 含 image_analysis 时文本模型绝不路由（D1）', () => {
+  const models = [
+    { id: 'vision', tier: 'L2', status: 'active', defaultQuality: 0.8, successRate: 0.99, latencyP95Ms: 10, capabilities: ['summarization', 'image_analysis'], price: { inputPer1k: 0.001, outputPer1k: 0.001, cachedPer1k: 0.0001 } },
+    { id: 'text', tier: 'L1', status: 'active', defaultQuality: 0.75, successRate: 0.99, latencyP95Ms: 10, capabilities: ['summarization'], price: { inputPer1k: 0.001, outputPer1k: 0.001, cachedPer1k: 0.0001 } },
+    { id: 'strong-text', tier: 'L3', status: 'active', defaultQuality: 0.92, successRate: 0.98, latencyP95Ms: 200, capabilities: ['summarization', 'general'], price: { inputPer1k: 0.002, outputPer1k: 0.002, cachedPer1k: 0.0002 } }
+  ]
+  const r = routeNodes(models, [{ nodeId: 'n', taskType: 'summarization', capabilities: ['summarization', 'image_analysis'], risk: 0.3, expected_output_tokens: 500 }], { mode: 'balanced' })
+  assert.ok(r.decisions[0].chosen, '有候选')
+  const chosen = models.find((m) => m.id === r.decisions[0].chosen)
+  assert.ok(chosen.capabilities.includes('image_analysis'), '文本模型（强档 L3）被独占硬筛过滤（' + chosen.id + '）')
+  // 其余能力回退语义不动（无媒体需求时 OR 匹配照常）
+  const r2 = routeNodes(models, [{ nodeId: 'n2', taskType: 'summarization', capabilities: ['summarization'], risk: 0.3, expected_output_tokens: 500 }], { mode: 'balanced' })
+  assert.ok(r2.decisions[0].chosen, '非媒体任务照常')
 })

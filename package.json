@@ -6,6 +6,12 @@
   "dsh": {
     "bundle": {
       "patch": "cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
     }
   },
   "scripts": {
@@ -21,12 +27,14 @@
     "./engine": {
       "default": "./lib/engine/index.js"
     },
+    "./client": "./app-pkg/client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/**/*.js",
     "lib/**/*.d.ts",
     "config",
+    "app-pkg",
     "cordis.patch.yml"
   ],
   "license": "MIT",
@@ -56,8 +64,25 @@
     "@deepseek-ai/dsh-agent": "^0.1.1-rc.2"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-commands": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
       "optional": true
     }
-  }
+  },
+  "directories": {
+    "doc": "docs",
+    "lib": "lib",
+    "test": "test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iguowz/dsh-cortex.git"
+  },
+  "author": "iguowz",
+  "bugs": {
+    "url": "https://github.com/iguowz/dsh-cortex/issues"
+  },
+  "homepage": "https://github.com/iguowz/dsh-cortex#readme"
 }

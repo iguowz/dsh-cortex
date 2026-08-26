@@ -8,7 +8,9 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { CortexService, heuristicModelEntry, buildSuggestedTree, dependencyLevels, settlePool, pendingLeafCount, refineAUsage, estimateACost, A_CACHE_HIT_RATIO, isPeakNow, diffOfUsage, observedMqcOf, valueAndPareto, prefReasonCoverage, PREFERENCE_REASON_COVERAGE, BUILTIN_CAPABILITIES, splitTextBy } from '../lib/service.js'
+import yaml from 'js-yaml'
+import { CortexService, heuristicModelEntry, buildSuggestedTree, dependencyLevels, settlePool, pendingLeafCount, estimateACost, A_CACHE_HIT_RATIO, isPeakNow, diffOfUsage, observedMqcOf, valueAndPareto, prefReasonCoverage, PREFERENCE_REASON_COVERAGE, BUILTIN_CAPABILITIES, splitTextBy } from '../lib/service.js'
+import { createBudget } from '../lib/engine/budget.js'
 import { driftOf } from '../lib/engine/router.js'
 import { buildFingerprint } from '../lib/engine/fingerprint.js'
 import { timelinePayload, createUiServer } from '../lib/ui-server.js'
@@ -26,7 +28,7 @@ function makeService() {
   return new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
 }
 
-test('service: 能力矩阵维度（第 71 轮）——媒体维度标签补全（image_analysis/audio_video_analysis）', async () => {
+test('service: 能力矩阵维度——媒体维度标签补全（image_analysis/audio_video_analysis）', async () => {
   // 能力目录：媒体维度独立标签（页面能力管理/矩阵列/评测候选可见）
   assert.ok(BUILTIN_CAPABILITIES.includes('image_analysis'), '能力目录应含图像分析维度')
   assert.ok(BUILTIN_CAPABILITIES.includes('audio_video_analysis'), '能力目录应含音视频理解维度')
@@ -43,7 +45,7 @@ test('service: 能力矩阵维度（第 71 轮）——媒体维度标签补全�
   assert.ok(r.decisions[0].chosen === 'deepseek-v4-flash-vision-exp', '图像分析节点应路由到视觉模型')
 })
 
-test('service: 大文本分片拆分（第 81 轮）——splitTextBy 纯函数 + decompose split 展开（分片+聚合）', async () => {
+test('service: 大文本分片拆分——splitTextBy 纯函数 + decompose split 展开（分片+聚合）', async () => {
   // 纯函数：chars/lines/单段/空文本
   const { parts, chunkSize } = splitTextBy('abcdefghij', 3, 'chars')
   assert.equal(parts.length, 3)
@@ -64,7 +66,7 @@ test('service: 大文本分片拆分（第 81 轮）——splitTextBy 纯函数 
     { goal: '摘要全文', task_type: 'summarization', capability: ['summarization'], input: long, output_schema: { type: 'object', additionalProperties: false, properties: { summary: { type: 'string' } }, required: ['summary'] }, split: { count: 3 } }
   ] })
   assert.equal(r.count, 4, '3 分片 + 1 聚合')
-  // 第 84 轮：聚合器为分片父容器（parentId=聚合 id）——executeTree 依赖 store.children(聚合id)
+  // 聚合器为分片父容器（parentId=聚合 id）——executeTree 依赖 store.children(聚合id)
   const agg = r.created.find((n) => n.type === 'aggregate')
   const parts2 = r.created.filter((n) => n.type === 'executor')
   assert.ok(agg && String(agg.id).endsWith('.agg'), '聚合节点 id 为 <父>.<n>.agg')
@@ -84,7 +86,7 @@ test('service: 大文本分片拆分（第 81 轮）——splitTextBy 纯函数 
   assert.throws(() => svc.decompose({ task_id: started.taskId, parent_id: 'T0', replace: true, children: [{ goal: 'x', capability: ['general'], input: '', split: { count: 2 } }] }), /split: 无文本输入/, '空文本应报错')
 })
 
-test('service: 敏感评级/最强回退链/自动模式（第 87 轮/V3）——纯函数 + 服务方法', async () => {
+test('service: 敏感评级/最强回退链/自动模式（/V3）——纯函数 + 服务方法', async () => {
   const { qualitySensitiveOf, rankModelsByStrength, roleScore } = await import('../lib/service.js')
   // ① 敏感评级：S=仲裁/终审/纠偏/高风险；M=统计/视觉/规划/评测；L=常规
   assert.equal(qualitySensitiveOf({ taskType: 'conflict_arbitration' }), 'S')
@@ -122,7 +124,7 @@ test('service: 敏感评级/最强回退链/自动模式（第 87 轮/V3）—�
   assert.equal(svc.autoMode(mkTask({ quality_requirement: 0.8 })), svc.config.routingMode)
 })
 
-test('service: reviewAgent（第 87 轮/V3）——auto 验收：常规阈值自动 accept；异常节点评审子 Agent 生成决策', async () => {
+test('service: reviewAgent（/V3）——auto 验收：常规阈值自动 accept；异常节点评审子 Agent 生成决策', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-revagent-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -143,7 +145,7 @@ test('service: reviewAgent（第 87 轮/V3）——auto 验收：常规阈值自
   assert.ok(dec.some((x) => x.startsWith('T0.2:incomplete:switch:review-agent')), '异常节点应由评审子 Agent 决策（source=review-agent）')
 })
 
-test('service: fixAgent（第 87 轮/V3）——fixAgentAuto 开启时 escalate→纠偏子 Agent（answer 直接落结果）', async () => {
+test('service: fixAgent（/V3）——fixAgentAuto 开启时 escalate→纠偏子 Agent（answer 直接落结果）', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fixagent-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   svc.config.fixAgentAuto = true
@@ -159,7 +161,7 @@ test('service: fixAgent（第 87 轮/V3）——fixAgentAuto 开启时 escalate�
   assert.equal(svc.store.get('nodes', 'T0.1').status, 'complete', '节点应标记完成（fix-agent）')
 })
 
-test('service: planAgent（第 87 轮/V3）——auto 拆解由最强模型规划生成；非法方案拒绝', async () => {
+test('service: planAgent（/V3）——auto 拆解由最强模型规划生成；非法方案拒绝', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-planagent-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const llm = fakeLlm([JSON.stringify({ children: [{ goal: '子目标A', task_type: 'classification', capability: ['classification'], quality_target: 0.8 }, { goal: '子目标B', task_type: 'summarization', capability: ['summarization'], quality_target: 0.8 }] })])
@@ -215,7 +217,7 @@ test('service: 僵尸任务巡检 retireZombieTasks（超时无活动 → failed
   svc.store.append('tasks', { id: 'z1', status: 'running', goal: 'z', at: new Date(Date.now() - 10 * 3600e3).toISOString(), createdAt: new Date(Date.now() - 10 * 3600e3).toISOString() })
   // 5h 前僵尸 running（无活动）→ 应终态化
   svc.store.append('tasks', { id: 'z2', status: 'running', goal: 'z', at: new Date(Date.now() - 5 * 3600e3).toISOString(), createdAt: new Date(Date.now() - 5 * 3600e3).toISOString() })
-  // 活跃：2h 前创建 + 5min 前尝试（第 57 轮：纪律窗口收窄为 15 分钟）→ 保留 running
+  // 活跃：2h 前创建 + 5min 前尝试（纪律窗口收窄为 15 分钟）→ 保留 running
   svc.store.append('tasks', { id: 'a1', status: 'running', goal: 'a', at: new Date(Date.now() - 2 * 3600e3).toISOString(), createdAt: new Date(Date.now() - 2 * 3600e3).toISOString() })
   svc.store.append('attempts', { id: 'att1', taskId: 'a1', nodeId: 'T0.1', status: 'complete', at: new Date(Date.now() - 5 * 60000).toISOString() })
   assert.equal(svc.retireZombieTasks(), 2, '应终态化 2 个僵尸任务（z1/z2）')
@@ -228,7 +230,7 @@ test('service: 僵尸任务巡检 retireZombieTasks（超时无活动 → failed
   assert.equal(svc.retireZombieTasks(), 0, '幂等（已终态跳过）')
 })
 
-test('service: 编排纪律会话级抑制（第 57 轮：仅本会话活跃流程压制；跨会话/遗留任务/超窗不压制）', () => {
+test('service: 编排纪律会话级抑制（仅本会话活跃流程压制；跨会话/遗留任务/超窗不压制）', () => {
   const svc = makeService()
   // 本会话任务：running + 5 分钟前尝试 → 会话内压制
   svc.store.append('tasks', { id: 't-same', status: 'running', sessionId: 'sess-x', goal: 'a', at: new Date(Date.now() - 60e3).toISOString(), createdAt: new Date(Date.now() - 60e3).toISOString() })
@@ -339,6 +341,36 @@ test('service: 全对话自动结算（settleSessionUsage 增量记账 kind=conv
   assert.equal(svc.settleSessionUsage(), 0)
 })
 
+test('service: 嵌套投影 {totals}（真实宿主形态）采到 output', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-proj-'))
+  // 真实宿主 stateOf('tokenUsage') 返回嵌套 { totals: { uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }, last }
+  let tu = { totals: { uncachedInputTokens: 100, outputTokens: 40, cacheReadTokens: 50, cacheWriteTokens: 10 }, last: null }
+  const agents = { list: () => [{ session: { id: 'sess-proj' }, options: { model: 'deepseek-v4-flash-vision-exp' } }] }
+  const proj = { stateOf: (s, k) => (k === 'tokenUsage' ? tu : undefined) }
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'agents' ? agents : n === 'sessionProjections' ? proj : undefined) }
+  assert.equal(svc.settleSessionUsage(), 1)
+  const u = svc.store.query('usage', (u) => u.kind === 'conversation').at(-1)
+  assert.equal(u.estimated, false, '真实投影应标 estimated=false')
+  assert.equal(u.tokens.input, 150, 'input = uncached(100) + cacheRead(50)')
+  assert.equal(u.tokens.output, 40, '嵌套投影 outputTokens 应被采集（此前读扁平 tu.uncachedInputTokens 恒 0）')
+  assert.equal(u.tokens.cached, 60, 'cached = cacheRead(50) + cacheWrite(10)')
+})
+
+test('service: recordAToolCall 嵌套投影采到 output', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-atcproj-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const tu = { totals: { uncachedInputTokens: 200, outputTokens: 60, cacheReadTokens: 30, cacheWriteTokens: 5 } }
+  const proj = { stateOf: (s, k) => (k === 'tokenUsage' ? tu : undefined) }
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'sessionProjections' ? proj : undefined) }
+  svc.recordAToolCall({ session: { id: 's-atc' }, options: {} }, 'start', { taskId: 't' }, 'task t')
+  const rec = svc.store.query('usage', () => true).at(-1)
+  assert.equal(rec.estimated, false, '投影命中 → estimated=false')
+  assert.equal(rec.role, 'A')
+  assert.equal(rec.tokens.output, 60, 'recordAToolCall 从嵌套投影采到 output（此前恒 0，A 成本漏计输出）')
+  assert.equal(rec.tokens.input, 230, 'input = uncached(200) + cacheRead(30)')
+})
+
 test('service: settle 独立链——工具调用明细后 conversation 仍记账（共享链回归保护）', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-settle2-'))
   // 同会话投影推进：先 recordAToolCall（吃掉 A 链增量）→ settle 必须仍能记 conversation
@@ -372,7 +404,8 @@ test('kpi: 会话级去重——有 conversation 总账的会话 A 成本不双�
   ]
   const agg = aAggregateOf(usage)
   assert.ok(Math.abs(agg.aCost - (1 + 5)) < 1e-9, `A 成本 = 会话1总账 $1 + 会话2明细 $5（实际 ${agg.aCost}）`)
-  assert.equal(agg.aCalls, 2, 'A 调用数 = conversation 1 + 明细会话 1')
+  // B5：aCalls 只计 A 工具调用（conversation 是 settle 记账行非调用——supervisorLeverage 防稀释）
+  assert.equal(agg.aCalls, 3, 'A 调用数 = 明细行（start+review+decompose），conversation 总账不计调用')
   assert.ok(Math.abs(agg.aTokens - (1100 + 5500)) < 1e-9, 'token 同口径去重')
 })
 
@@ -436,6 +469,19 @@ test('service: disabled 模型不得作为工具模型/评估器被调用', () =
   assert.equal(rec.role, 'A')
   assert.equal(rec.estimated, true, '无 tokenMeter 时应标注 estimated')
   assert.ok(rec.tokens.input >= 1)
+})
+
+test('service: recordAToolCall tokenMeter.totalTokens 兜底——真实重放计量标 estimated=false', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-atc-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  // 无 sessionProjections；tokenMeter 仅返回 totalTokens（重放计量，无 usage/output 拆分）
+  const meter = { measure: () => ({ baseline: { kind: 'replay' }, totalTokens: 12000 }) }
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'tokenMeter' ? meter : undefined) }
+  svc.recordAToolCall({ session: { id: 's', header: {} }, options: {} }, 'start', { taskId: 't' }, 'task t')
+  const rec = svc.store.query('usage', () => true).at(-1)
+  assert.equal(rec.role, 'A')
+  assert.equal(rec.estimated, false, 'tokenMeter.totalTokens 是真实会话重放计量（非 label 估算），不得标 estimated')
+  assert.equal(rec.tokens.input, 12000, '重放计量 totalTokens 计入 input')
 })
 
 test('service: discoverModels 复用 DSH llm 目录（listProviders/listModels）', async () => {
@@ -524,35 +570,6 @@ test('service: buildSuggestedTree 策略跳层建议', () => {
   assert.equal(tree[0].quality_target, 0.85)
   assert.deepEqual(tree[0].capability, ['general'])
   assert.equal(buildSuggestedTree({ decomposition_pattern: [] }), null)
-})
-
-test('service: refineAUsage 从会话事件精化 A 成本（仅 cortex 工具调用步骤）', () => {
-  const parent = {
-    options: { provider: 'deepseek-official', model: 'deepseek-v4-flash-vision-exp' },
-    session: {
-      events: [
-        // cortex 工具调用步骤：计入（assistant/message 的 tool_calls 命中 callId）
-        { type: 'assistant/message', time: new Date(Date.now() - 60000).toISOString(), data: { usage: { inputTokens: 1000, outputTokens: 300, cacheReadTokens: 50, cacheWriteTokens: 10 }, message: { tool_calls: [{ id: 'c1' }] } } },
-        { type: 'tool/call', time: new Date(Date.now() - 60000).toISOString(), data: { callId: 'c1', name: 'cortex_start' } },
-        // 与任务无关的会话步骤（无 cortex 工具调用）：不计入
-        { type: 'assistant/message', time: new Date(Date.now() - 30000).toISOString(), data: { usage: { inputTokens: 99999, outputTokens: 99999 } } },
-        // 无关工具（tssdp）步骤：不计入
-        { type: 'assistant/message', time: new Date(Date.now() - 20000).toISOString(), data: { usage: { inputTokens: 5000, outputTokens: 500 }, message: { tool_calls: [{ id: 'c2' }] } } },
-        { type: 'tool/call', time: new Date(Date.now() - 20000).toISOString(), data: { callId: 'c2', name: 'tssdp_stats' } },
-        { type: 'turn/start', time: new Date().toISOString(), data: {} }
-      ]
-    }
-  }
-  const task = { createdAt: new Date(Date.now() - 120000).toISOString() }
-  const models = [{ id: 'deepseek-v4-flash-vision-exp', price: { inputPer1k: 0.0011, outputPer1k: 0.004, cachedPer1k: 0.0002 } }]
-  const refined = refineAUsage(parent, task, models, { warn() {} })
-  assert.ok(refined)
-  assert.equal(refined.tokens.output, 300, '只含 cortex 工具步骤的 output')
-  assert.equal(refined.tokens.cached, 60)
-  assert.equal(refined.tokens.input, 1000)
-  assert.equal(refined.steps, 1)
-  assert.ok(refined.cost > 0)
-  assert.equal(refined.model, 'deepseek-v4-flash-vision-exp')
 })
 
 test('service: evaluate 评测闭环（mock 失败路径 → 记录 + 无画像回写）', async () => {
@@ -669,6 +686,10 @@ test('service: 任务输入传播到叶子节点（chat 执行器提示词必需
   const started = await svc.startTask({ goal: 'g', input: { feedback: ['好评', '差评'] }, profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.02 } }, parent)
   // 子节点未显式给 input → 继承任务输入
   const d = svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: 'a', task_type: 'x', capability: ['classification'] }, { goal: 'b', task_type: 'x', capability: ['structured_extraction'], input: '显式输入' }] })
+  assert.equal(d.parentId, 'T0', '返回须携带 parentId（此前工具 render 恒 fallback T0）')
+  // 非根父节点：返回 parentId 须反映真实父节点（不落回 T0）——工具拆解非根节点文案准确性
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0.1', children: [{ goal: 'c', task_type: 'x', capability: ['classification'] }] })
+  assert.equal(svc.store.children(started.taskId, 'T0.1').length, 1, '非根父节点拆解应挂在其下')
   const n1 = svc.store.get('nodes', 'T0.1')
   assert.deepEqual(n1.input, { feedback: ['好评', '差评'] }, '子节点应继承任务输入')
   const n2 = svc.store.get('nodes', 'T0.2')
@@ -682,7 +703,7 @@ test('service: 模型偏好 setModelPreference——持久化/重启恢复/路�
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile, defaultExecutorModel: 'Qwen3.8-9B-GGUF' })
   const r = svc.setModelPreference('deepseek-v4-flash-vision-exp')
   assert.equal(r.modelId, 'deepseek-v4-flash-vision-exp')
-  // 第 66 轮实测发现的缺陷：_preferredModel 存字符串 → preferredModelId() 取 .modelId 恒 null；
+  // 实测发现的缺陷：_preferredModel 存字符串 → preferredModelId() 取 .modelId 恒 null；
   // 必须与持久化记录同形（{modelId, at}）——同进程内 GET/路由应立即可见
   assert.equal(svc.preferredModelId(), 'deepseek-v4-flash-vision-exp', '设置后同进程应立即可读')
   assert.ok(fs.existsSync(path.join(dir, 'model_preference.json')), '偏好应持久化')
@@ -702,7 +723,7 @@ test('service: 模型偏好 setModelPreference——持久化/重启恢复/路�
   const res2 = await svc2.execute({ task_id: started.taskId, node_ids: ['T0.1'], force_models: ['deepseek-v4-flash'] }, parent)
   assert.equal(res2.results[0].decision.mode, 'forced', 'force 仍最优先')
 })
-test('service: 偏好内容（第 67 轮）——内容覆盖采用/未覆盖回退（prefSkip 审计）/旧格式兼容', async () => {
+test('service: 偏好内容——内容覆盖采用/未覆盖回退（prefSkip 审计）/旧格式兼容', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-prefreason-'))
   const modelsFile = path.resolve('config/models.yaml')
   // 纯函数：覆盖度判定（场景被偏好内容描述 → 高；无关合同 → 低）
@@ -727,7 +748,7 @@ test('service: 偏好内容（第 67 轮）——内容覆盖采用/未覆盖回
   const r2 = await svc.execute({ task_id: s2.taskId, node_ids: ['T0.1'] }, parent)
   assert.notEqual(r2.results[0].decision.mode, 'preferred-session', '内容未覆盖不应采用偏好')
   assert.ok(String(r2.results[0].decision.prefSkip ?? '').includes('not covered'), '应带未覆盖审计')
-  // 场景②'：内容覆盖但**能力标签不匹配** → 仍采用偏好（第 68 轮：用户偏好优先执行，能力仅建议项）
+  // 场景②'：内容覆盖但**能力标签不匹配** → 仍采用偏好（用户偏好优先执行，能力仅建议项）
   // 复现用户实机场景：偏好 Qwythos 类模型 + 内容“图片”，图片任务（document_analysis 能力）→ 实际派给偏好模型
   svc.setModelPreference('Qwen3.8-9B-GGUF', '图片')
   const s2b = await svc.startTask({ goal: '图片分析', input: { t: 'x' }, profile: { task_type: 'document_analysis', domain: 'media', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['document_analysis'] } }, parent)
@@ -748,7 +769,7 @@ test('service: 偏好内容（第 67 轮）——内容覆盖采用/未覆盖回
   assert.equal(r3.results[0].decision.mode, 'preferred-session', '旧格式（无偏好内容）应保持旧行为')
 })
 
-test('service: 执行反馈画像（第 69 轮）——执行回写/持久化/路由采用/重置清除', () => {
+test('service: 执行反馈画像——执行回写/持久化/路由采用/重置清除', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-execfb-'))
   const modelsFile = path.resolve('config/models.yaml')
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile })
@@ -770,7 +791,7 @@ test('service: 执行反馈画像（第 69 轮）——执行回写/持久化/�
   const rm = svc2.routingModels().find((x) => x.id === 'deepseek-v4-flash-vision-exp')
   assert.ok(Math.abs(rm.successRate - 0.6667) < 0.001, '执行成功率替代静态')
   assert.ok(svc2.routingModels().find((x) => x.id === 'empero-ai/Qwythos-9B-GGUF').successRate === 0.95, '样本不足保持静态')
-  // 第 80 轮：评测回写不得覆盖丢失执行画像（prev 键保留；实机回归：评测后 exec/measured 被清空）
+  // 评测回写不得覆盖丢失执行画像（prev 键保留；实机回归：评测后 exec/measured 被清空）
   svc2.updateModelProfile('deepseek-v4-flash-vision-exp', 'general', 0.8, 0.9, 0, 0, 2)
   const after = JSON.parse(fs.readFileSync(path.join(dir, 'profile_overrides.json'), 'utf8'))
   assert.ok(after['deepseek-v4-flash-vision-exp'].exec, '评测回写后 exec 应保留')
@@ -780,7 +801,7 @@ test('service: 执行反馈画像（第 69 轮）——执行回写/持久化/�
   assert.equal(svc2.model('deepseek-v4-flash-vision-exp').exec, undefined, 'reset 清除执行画像')
 })
 
-test('service: 用户主动调用守卫（第 78 轮）——文本模型编造读图声称不采信；诚实/视觉模型/非主动不受影响', async () => {
+test('service: 用户主动调用守卫——文本模型编造读图声称不采信；诚实/视觉模型/非主动不受影响', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-guard-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   // mock 宿主 llm：文本模型（无 image）与视觉模型（image）两态
@@ -938,7 +959,7 @@ test('service: executeTree 递归任务树调度（叶子执行 + 聚合汇总�
   assert.ok(root.resultValue && root.resultValue.merged, '聚合节点应保留子结果')
   // DAG 顺序：T0.2 依赖 A? 本例无依赖；验证并行批次结果数量 ≥2
   assert.ok(tree.results.length >= 2)
-  // 第 82 轮防回归：failed 是终态——每个叶子恰好执行一次（此前 recursive 每轮重复调度成倍堆积）；
+  // 防回归：failed 是终态——每个叶子恰好执行一次（此前 recursive 每轮重复调度成倍堆积）；
   // 聚合节点（T0）的记账 attempt 不计入（聚合执行非叶子调度）
   const atts = svc.store.query('attempts', (a) => a.taskId === started.taskId)
   assert.equal(atts.filter((a) => a.nodeId !== 'T0').length, 2, '叶子各执行一次（failed 不重复调度）')
@@ -971,7 +992,7 @@ test('service: evaluate 输出各维度能力 + 能力矩阵回写', async () =>
   assert.equal(m.capStats.classification.successRate, 0)
 })
 
-test('ui: 任务展示状态映射（第 85 轮）——running+全终态→review / 有失败→failed / 未完成→running', async () => {
+test('ui: 任务展示状态映射——running+全终态→review / 有失败→failed / 未完成→running', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-display-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1090,7 +1111,7 @@ test('ui: /api/matrix 模型×能力矩阵（四维画像聚合）', async () =>
   }
 })
 
-test('ui: 未验证能力无分值（第 72 轮）——矩阵仅实测才显示，静态声明/defaultQuality 不冒充实测', async () => {
+test('ui: 未验证能力无分值——矩阵仅实测才显示，静态声明/defaultQuality 不冒充实测', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-verified-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const ui = createUiServer(svc, { port: 8796 })
@@ -1131,7 +1152,7 @@ test('ui: 未验证能力无分值（第 72 轮）——矩阵仅实测才显示
   }
 })
 
-// ─────────────────────── 第 55 轮：各维度能力评估 / 递归调用 / 一键评测 ───────────────────────
+// ─────────────────────── 各维度能力评估 / 递归调用 / 一键评测 ───────────────────────
 
 /** fake LLM：单次返回给定文本 JSON（可顺序消费 replies），记录调用模型参数。 */
 function fakeLlm(replies) {
@@ -1153,10 +1174,11 @@ test('service: evaluate 默认用例路径（不传 cases/use_saved → 内置�
   const svc = makeService()
   svc.ctx = makeContext({ get: (n) => (n === 'subagents' ? { start: async () => ({ result: Promise.resolve({ stopReason: 'error', structured: undefined, output: [], diagnostic: 'mock' }), dispose: async () => {}, localAgent: undefined, id: 'm' }) } : undefined) })
   const parent = { session: { id: 's1', header: {} }, options: {} }
-  // 关键：无 cases 且无 use_saved —— 旧代码内层循环 args.cases=undefined 抛 TypeError（第 55 轮修复）
+  // 关键：无 cases 且无 use_saved —— 旧代码内层循环 args.cases=undefined 抛 TypeError（修复）
   const out = await svc.evaluate({}, parent)
   assert.ok(out.models.length >= 3, '默认应评测全部 active 非 L0 模型（实际 ' + out.models.length + '）')
   assert.ok(out.models.every((m) => m.cases.length === 7), '每个模型应跑完内置默认 7 用例（不崩溃）')
+  assert.equal(out.cases, 7, '工具 render 读 value.cases——返回须携带用例数（此前缺该字段展示 undefined）')
   assert.equal(out.origin, 'agent')
   // evaluations 记录落库（页面/后续可查）
   const rec = svc.store.query('evaluations', () => true).at(-1)
@@ -1214,7 +1236,7 @@ test('service: 聚合节点加固——禁用模型不充当聚合 + schema/Gate
   const modelsFile = path.resolve('config/models.yaml')
   const llm = fakeLlm(['{"result":"x","summary":"s"}'])
   const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm : undefined) }), { stateDir: dir, modelsFile, defaultExecutorModel: 'deepseek-v4-flash' })
-  svc.setModelEnabled('deepseek-v4-flash', false) // 禁用默认聚合模型（33 轮标准：禁用绝不调用）
+  svc.setModelEnabled('deepseek-v4-flash', false) // 禁用默认聚合模型（标准：禁用绝不调用）
   const parent = { session: { id: 's1', header: {} }, options: {} }
   const started = await svc.startTask({ goal: 'g', input: { t: 'x' }, profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1 } }, parent)
   // 根声明聚合输出 schema（required summary）
@@ -1266,7 +1288,7 @@ test('service: executeTree 递归透传 evaluate=gate2（runGate2 被调用且�
   assert.ok(tree.results.some((r) => r.quality && r.quality.overall === 1), 'Gate2 质量应聚合到结果')
 })
 
-test('service: executeNode chat 模式无父 Agent 可执行（第 55 轮修复过度限制）', async () => {
+test('service: executeNode chat 模式无父 Agent 可执行（修复过度限制）', async () => {
   const { executeNode } = await import('../lib/engine/executor.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-noparent-'))
   const store = new (await import('../lib/engine/store.js')).JsonlStore(dir)
@@ -1513,7 +1535,7 @@ test('service: decompose 容器化（executor 被拆 → planning，验收 pendi
   const started = await svc.startTask({ goal: 'g', input: 'x', profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1 } }, parent)
   svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: 'a', task_type: 'x', capability: ['general'] }] })
   assert.equal(svc.store.get('nodes', 'T0.1').type, 'executor')
-  // 继续拆 T0.1 → 容器化（第 61 轮：此前保持 executor 导致任务无法 succeeded）
+  // 继续拆 T0.1 → 容器化（此前保持 executor 导致任务无法 succeeded）
   svc.decompose({ task_id: started.taskId, parent_id: 'T0.1', replace: true, children: [{ goal: 'a1', task_type: 'x', capability: ['general'] }, { goal: 'a2', task_type: 'x', capability: ['general'] }] })
   assert.equal(svc.store.get('nodes', 'T0.1').type, 'planning', '被拆节点应转容器')
   assert.equal(svc.store.get('nodes', 'T0.1').status, 'decomposed')
@@ -1587,9 +1609,9 @@ test('ui: SSE 首帧可达 + 客户端断开干净清理（res close 语义防�
     ui.stop()
   }
 })
-// ─────────────────────── 第 88 轮：统计确定性 + compute 节点 ───────────────────────
+// ─────────────────────── 统计确定性 + compute 节点 ───────────────────────
 
-test('service: 统计节点 = 提取投票（早停）+ 引擎确定性计算（第 88 轮）——模型只提取，计数不入模型', async () => {
+test('service: 统计节点 = 提取投票（早停）+ 引擎确定性计算——模型只提取，计数不入模型', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-stat-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1611,7 +1633,7 @@ test('service: 统计节点 = 提取投票（早停）+ 引擎确定性计算（
   const spawnExtract = async () => { calls++; return mkOut([{ t: '风险' }, { t: '合规' }]) }
   const res = await svc.runStatisticsNode(task, node, [m1, m1], {}, budget, parent, spawnExtract, decision)
   assert.equal(res.status, 'complete')
-  assert.equal(calls, 2, '两轮一致应早停（节省第 3 轮）')
+  assert.equal(calls, 2, '两轮一致应早停（节省）')
   assert.equal(res.statistics.earlyStopped, true)
   const done = svc.store.get('nodes', 'T0.1')
   assert.equal(done.status, 'complete')
@@ -1634,7 +1656,7 @@ test('service: 统计节点 = 提取投票（早停）+ 引擎确定性计算（
   assert.ok(usage.some((u) => u.kind === 'statistics-compute' && u.role === 'L0' && u.cost === 0), '引擎 usage 行（role=L0）')
 })
 
-test('service: 统计多数决合并（第 88 轮）——多数票记录纳入、孤票排除；schema 映射与未映射键拒绝', async () => {
+test('service: 统计多数决合并——多数票记录纳入、孤票排除；schema 映射与未映射键拒绝', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-stat2-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1645,7 +1667,7 @@ test('service: 统计多数决合并（第 88 轮）——多数票记录纳入�
   const m1 = svc.model('deepseek-v4-flash')
   const decision = { nodeId: 'T0.1', chosen: m1.id, provider: m1.provider, tier: m1.tier, mode: 'balanced' }
   const mkOut = (records) => ({ status: 'complete', stopReason: 'completed', usage: { input: 1, output: 1, cached: 0 }, cost: 0.000001, latencyMs: 1, gate0: { ok: true, violations: [] }, selfCheck: { confidence: 0.9, completed: 1, missing: 0 }, artifactReports: null, diagnostic: null, fallbackUsed: false, precheck: false, fromCache: false, value: { records } })
-  // 3 轮：第 2 轮少 c（部分），第 3 轮多有 d（孤票）→ 合并后 a/b/c（c 2/3 票；d 1/3 排除）
+  // 3 轮：少 c（部分），多有 d（孤票）→ 合并后 a/b/c（c 2/3 票；d 1/3 排除）
   const seq = [[{ t: 'a' }, { t: 'b' }, { t: 'c' }], [{ t: 'a' }, { t: 'b' }], [{ t: 'a' }, { t: 'b' }, { t: 'c' }, { t: 'd' }]]
   let i = 0
   const res = await svc.runStatisticsNode(task, svc.store.get('nodes', 'T0.1'), [m1, m1, m1], {}, budget, parent, async () => mkOut(seq[i++]), decision)
@@ -1674,7 +1696,7 @@ test('service: 统计多数决合并（第 88 轮）——多数票记录纳入�
   assert.ok(String(res4.reason).includes('statistics-extract'), '提取全失败 → failed 链')
 })
 
-test('service: compute 节点（第 88 轮）——decompose 透传 + 引擎执行 + 依赖父结果 + 文本统计', async () => {
+test('service: compute 节点——decompose 透传 + 引擎执行 + 依赖父结果 + 文本统计', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-compute-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1713,7 +1735,7 @@ test('service: compute 节点（第 88 轮）——decompose 透传 + 引擎执�
   assert.equal(svc.store.get('nodes', wid).resultValue.stats.word_count, 3)
 })
 
-test('service: E 级引擎结果自动验收（第 88 轮）——确定性结果免 A 评审', async () => {
+test('service: E 级引擎结果自动验收——确定性结果免 A 评审', async () => {
   const svc = makeService()
   svc.store.append('tasks', { id: 't1', status: 'running', goal: 'g', profile: {}, fingerprint: {} })
   svc.store.append('nodes', { id: 'T0.1', taskId: 't1', parentId: 'T0', type: 'executor', status: 'complete', goal: '统计计数', taskType: 'statistics', quality: { overall: 1, hardFails: [], pass: true }, quality_source: 'engine' })
@@ -1725,9 +1747,9 @@ test('service: E 级引擎结果自动验收（第 88 轮）——确定性结�
   assert.ok(res.decisions.every((d) => d.source === 'auto' && d.next_action === 'accept'), '确定性结果免 A 评审')
   assert.equal(svc.store.get('tasks', 't1').status, 'succeeded', '全部自动接受 → 任务成功')
 })
-// ─────────────────────── 第 89 轮：L0 能力库（AI 生成/先查后建/积累） ───────────────────────
+// ─────────────────────── L0 能力库（AI 生成/先查后建/积累） ───────────────────────
 
-test('service: L0 能力库 API（第 89 轮）——add 校验入库 / run / list / remove / 持久化恢复 / 非法拒绝', async () => {
+test('service: L0 能力库 API——add 校验入库 / run / list / remove / 持久化恢复 / 非法拒绝', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0api-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   // add：完整校验（样例 + 禁词 + 确定性）通过才入库
@@ -1761,10 +1783,10 @@ test('service: L0 能力库 API（第 89 轮）——add 校验入库 / run / li
   assert.equal((await svc.l0Api('list')).capabilities.length, 0)
 })
 
-test('service: L0 执行路径（第 89 轮）——先查后建：显式命中直跑 / 缺失 AI 生成 / 校验失败拒绝 / 关键词命中 / 连续失败禁用', async () => {
+test('service: L0 执行路径——先查后建：显式命中直跑 / 缺失 AI 生成 / 校验失败拒绝 / 关键词命中 / 连续失败禁用', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0run-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
-  // 第 91 轮：本场景含多次 L0 生成（S 调用）——放宽配额至覆盖场景（配额本身另测；默认 0.30 占比对小任务会先触发门控）
+  // 本场景含多次 L0 生成（S 调用）——放宽配额至覆盖场景（配额本身另测；默认 0.30 占比对小任务会先触发门控）
   svc.config.sTierQuota = { maxCallsPerNode: 2, maxCostPerTask: 1, maxCostRatio: 1.5 }
   const parent = { session: { id: 's1', header: {} }, options: {} }
   // 预置能力（手工 add，模拟已积累）
@@ -1815,7 +1837,7 @@ test('service: L0 执行路径（第 89 轮）——先查后建：显式命中�
   assert.equal(badSpec.failures, 3, '失败统计累计')
   assert.equal(badSpec.disabled, true, '连续失败应禁用')
 })
-test('service: L0 生成器 JSON 包装兼容（第 89 轮补）——{"code":...} 外壳接受', async () => {
+test('service: L0 生成器 JSON 包装兼容——{"code":...} 外壳接受', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0wrap-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1830,7 +1852,7 @@ test('service: L0 生成器 JSON 包装兼容（第 89 轮补）——{"code":..
   const gen = svc.l0List().find((s) => s.id.startsWith('l0-数值翻倍'))
   assert.ok(gen && gen.createdBy === 'ai', '应入库（v' + (gen?.version ?? '?') + '）')
 })
-test('service: 已验收节点不重复评审（第 89 轮补）——accepted 跳过自动评审', async () => {
+test('service: 已验收节点不重复评审——accepted 跳过自动评审', async () => {
   const svc = makeService()
   svc.store.append('tasks', { id: 't1', status: 'running', goal: 'g', profile: {}, fingerprint: {} })
   svc.store.append('nodes', { id: 'T0.1', taskId: 't1', parentId: 'T0', type: 'executor', status: 'accepted', goal: '已验收' })
@@ -1841,7 +1863,7 @@ test('service: 已验收节点不重复评审（第 89 轮补）——accepted �
   assert.equal(dec.length, 1, '只应产生 T0.2 的自动决策')
   assert.equal(dec[0].node_id, 'T0.2')
 })
-test('service: 词频统计归一化（第 89 轮补）——模型给 {term,count} 偷懒形状仍确定性统计口径一致', async () => {
+test('service: 词频统计归一化——模型给 {term,count} 偷懒形状仍确定性统计口径一致', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-tf-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1859,7 +1881,7 @@ test('service: 词频统计归一化（第 89 轮补）——模型给 {term,cou
   assert.deepEqual(tf, [{ term: '风险', count: 2 }, { term: '合规', count: 1 }], '词元剔除 + 计数倍率复录：词频不失真（风险×2/合规×1）')
   assert.equal(svc.store.get('nodes', 'T0.1').quality_source, 'engine')
 })
-test('service: 纯文本统计直算（第 89 轮补）——词频/字数零模型精确；重跑逐位一致', async () => {
+test('service: 纯文本统计直算——词频/字数零模型精确；重跑逐位一致', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-txtstat-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1886,7 +1908,24 @@ test('service: 纯文本统计直算（第 89 轮补）——词频/字数零模
   assert.equal(res3.results[0].status, 'complete')
   assert.equal(svc.store.get('nodes', 'T0.2').resultValue.stats.char_count, 5)
 })
-test('service: planAgent 契约缝隙修复（第 90 轮）——compute_spec⇒compute / 语义依赖解析 / 提取结果→词频 ranking', async () => {
+
+test('service: 纯文本 compute+output_schema 契约映射——word_count/term_frequency 落地不丢、不判失败', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-txtschema-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '统计文本', profile: { task_type: 'statistics', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.05, capability: ['structured_extraction'] } }, parent)
+  // Bug A：output_schema 声明 word_count——schemaKeyToOp 此前无映射 → unmapped+additionalProperties:false → gate0 fail
+  // Bug B：纯文本（input 为字符串，无 records）schema 映射 term_frequency——此前用 records??[] 重算成空，丢真实词频
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ _id: 'T0.1', goal: '统计风险/合规词频与字数', task_type: 'statistics', type: 'compute', input: '风险 风险 合规 流程 风险', compute: { ops: [{ op: 'term_frequency' }, { op: 'word_count' }] }, output_schema: { type: 'object', additionalProperties: false, properties: { term_frequency: { type: 'array', items: { type: 'object', properties: { term: { type: 'string' }, count: { type: 'number' } } } }, word_count: { type: 'number' } }, required: ['term_frequency', 'word_count'] } }] })
+  const res = await svc.execute({ task_id: started.taskId, node_ids: ['T0.1'] }, parent)
+  assert.equal(res.results[0].status, 'complete', 'schema 声明 word_count 的 compute 节点不得被判无法确定性计算')
+  const v = res.results[0].value
+  const byTerm = Object.fromEntries((v.term_frequency ?? []).map((x) => [x.term, x.count]))
+  assert.equal(byTerm['风险'], 3, '纯文本 term_frequency 落地真实词频（不被 records??[] 算成空）')
+  assert.equal(v.word_count, 5, 'word_count 键映射落值（文本 5 词）')
+})
+
+test('service: planAgent 契约缝隙修复——compute_spec⇒compute / 语义依赖解析 / 提取结果→词频 ranking', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-pair-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -1906,7 +1945,55 @@ test('service: planAgent 契约缝隙修复（第 90 轮）——compute_spec⇒
   assert.equal(res.results[0].status, 'complete', '提取→引擎词频排行闭环')
   assert.deepEqual(res.results[0].value, { ranking: [{ term: '风险', count: 2 }, { term: '合规', count: 1 }] }, 'ranking 契约映射（词元归一化后精确）')
 })
-test('service: S 档配额门控（第 91 轮）——planAgent 回退次强 / L0 生成拦截 / 配置可调', async () => {
+
+test('service: 依赖引用——显式大写 id 精确命中（防语义兜底误映射）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-depid-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '统计词频', input: { 合同: '风险 风险' }, profile: { task_type: 'statistics', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.05, capability: ['structured_extraction'] } }, parent)
+  // 依赖引用用**节点真实 id（含大写 T）**——resolveDep 已 toLowerCase，旧逻辑 `n.id === rf` 恒 false
+  // → 语义兜底把显式 'T0.1.1' 误映射为唯一提取器（重复/错配，统计节点丢失真实数据源）。
+  const d = svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { _id: 'T0.1.1', goal: '提取术语记录', task_type: 'structured_extraction', capability: ['structured_extraction'], input: '原文' },
+    { _id: 'T0.1.2', goal: '对提取记录做词频排行', task_type: 'statistics', compute: { ops: [{ op: 'term_frequency' }] }, depends_on: ['T0.1.1'], input: null },
+    { _id: 'T0.1.3', goal: '再次对提取记录做词频排行', task_type: 'statistics', compute: { ops: [{ op: 'term_frequency' }] }, depends_on: ['T0.1.1', 'T0.1.2'], input: null }
+  ] })
+  const n2 = d.created.find((n) => n.id === 'T0.1.2')
+  assert.deepEqual(n2.depends_on, ['T0.1.1'], '显式大写 id 依赖精确命中（不被语义解析吞掉）')
+  const n3 = d.created.find((n) => n.id === 'T0.1.3')
+  assert.deepEqual(n3.depends_on, ['T0.1.1', 'T0.1.2'], '多 id 依赖逐项精确命中，不重复/不掺入非目标节点')
+})
+
+test('service: 多次 decompose 节点 id 不碰撞——新增子节点避开既有同级 id，防树破坏', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-idcoll-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '分析文档', profile: { task_type: 'document_analysis', complexity: 0.4, risk: 0.3, quality_requirement: 0.8, budget_limit: 0.05, capability: ['structured_extraction'] } }, parent)
+  // 第 1 次 decompose：3 个提取器
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { goal: '提取 docA', task_type: 'structured_extraction', capability: ['structured_extraction'] },
+    { goal: '提取 docB', task_type: 'structured_extraction', capability: ['structured_extraction'] },
+    { goal: '提取 docC', task_type: 'structured_extraction', capability: ['structured_extraction'] }
+  ] })
+  // 第 2 次：嵌套拆解 T0.1（容器化）——新增 T0.1.1/T0.1.2，但 T0.1 本身仍在
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0.1', children: [
+    { goal: '提取金额', task_type: 'structured_extraction', capability: ['structured_extraction'] },
+    { goal: '提取期限', task_type: 'structured_extraction', capability: ['structured_extraction'] }
+  ] })
+  // 第 3 次：再加一个**汇总节点**（无 _id）——旧逻辑会按 `${parentId}.${index+1}` 生成 T0.1 与既有容器碰撞
+  const d3 = svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { goal: '汇总报告', task_type: 'summarization', capability: ['summarization'], depends_on: ['T0.1', 'T0.2', 'T0.3'] }
+  ] })
+  const agg = d3.created[0]
+  assert.notEqual(agg.id, 'T0.1', '新增节点不得复用既有同级 id（碰撞会覆盖已拆解容器，破坏树）')
+  assert.ok(agg.id.startsWith('T0.'), '新节点仍应挂在父级下')
+  // 碰撞后既有节点仍在
+  assert.ok(svc.store.getNode(started.taskId, 'T0.1'), '碰撞修复后 T0.1 容器保留')
+  assert.ok(svc.store.getNode(started.taskId, 'T0.1.1'), 'T0.1.1 子节点保留')
+  assert.ok(svc.store.getNode(started.taskId, 'T0.1.2'), 'T0.1.2 子节点保留')
+})
+
+test('service: S 档配额门控——planAgent 回退次强 / L0 生成拦截 / 配置可调', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-stier-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   svc.config.sTierQuota = { maxCallsPerNode: 1, maxCostPerTask: 1, maxCostRatio: 1.5 }
@@ -1932,7 +2019,7 @@ test('service: S 档配额门控（第 91 轮）——planAgent 回退次强 / L
   const rep = await svc.report({ task_id: 't1' }, parent)
   assert.ok(rep.task.sTier && typeof rep.task.sTier.gate.ok === 'boolean' && typeof rep.task.sTier.gate.used.cost === 'number', '任务报表应含 sTier 门控与已用量')
 })
-test('service: 模板指标回环（第 92 轮）——成败回写/连续失败降级/重启用回滚/幂等', () => {
+test('service: 模板指标回环——成败回写/连续失败降级/重启用回滚/幂等', () => {
   const svc = makeService()
   svc.config.policyDegradeAfterFailures = 2
   const parent = { session: { id: 's', header: {} }, options: {} }
@@ -1965,7 +2052,7 @@ test('service: 模板指标回环（第 92 轮）——成败回写/连续失败
   p = svc.store.get('policies', pol.policyId)
   assert.equal(p.metrics.failures, 2, '每任务仅计一次（metricsRecordedAt 幂等）')
 })
-test('service: L0→评测用例联动（第 93 轮）——add/generate 自动登记 + 幂等', async () => {
+test('service: L0→评测用例联动——add/generate 自动登记 + 幂等', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0ev-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   // add（带样例）→ 自动登记评测用例
@@ -1988,7 +2075,7 @@ test('service: L0→评测用例联动（第 93 轮）——add/generate 自动�
   assert.equal(cases3.userCases.filter((c) => String(c.goal).startsWith('L0 能力校验: ')).length, 2, 'AI 生成能力也应登记')
 })
 
-test('service: 模板版本对比 + 任务预算/模板快照（第 94 轮）', async () => {
+test('service: 模板版本对比 + 任务预算/模板快照', async () => {
   const svc = makeService()
   const parent = { session: { id: 's', header: {} }, options: {} }
   const finger = buildFingerprint({ task_type: 'stats', domain: 't', complexity: 0.3, risk: 0.2 })
@@ -2014,7 +2101,7 @@ test('service: 模板版本对比 + 任务预算/模板快照（第 94 轮）', 
   assert.ok(rep.task.template.metrics, '快照含模板指标')
 })
 
-test('service: recordSCall 池记账（第 94 轮补）——子 Agent 调用计入对应预算池', async () => {
+test('service: recordSCall 池记账——子 Agent 调用计入对应预算池', async () => {
   const svc = makeService()
   const b = { limit: 0.05, split: { plan: 0.1, exec: 0.7, quality: 0.1, emergency: 0.1 }, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0, quality: 0, emergency: 0 } }
   svc.store.append('tasks', { id: 't1', status: 'running', goal: 'g', budget: b, fingerprint: {} })
@@ -2030,7 +2117,7 @@ test('service: recordSCall 池记账（第 94 轮补）——子 Agent 调用计
   assert.equal(task.budget.used.emergency, 0)
 })
 
-test('service: 模板版本自动择优（第 95 轮）——指标驱动选择且劣质/降级版本出局', () => {
+test('service: 模板版本自动择优——指标驱动选择且劣质/降级版本出局', () => {
   const svc = makeService()
   const finger = buildFingerprint({ task_type: 'stats', domain: 't', complexity: 0.3, risk: 0.2 })
   const mk = (id, version, metrics, status) => { svc.store.append('policies', { id, version, fingerprint: finger.features, task_type: 'stats', domain: 't', recommended_depth: 1, decomposition_pattern: [], node_policies: [], quality_rules: {}, model_policy: {}, recovery_policy: {}, sample_size: 10, confidence: 0.9, status, enabled: true, metrics, tags: [] }) }
@@ -2049,7 +2136,7 @@ test('service: 模板版本自动择优（第 95 轮）——指标驱动选择�
   assert.equal(m3.source, 'fresh_plan', '不同指纹不命中')
 })
 
-test('service: Gate2 抽查自动化（第 96 轮）——规则表 + 自动触发接线 + 质量池支出', async () => {
+test('service: Gate2 抽查自动化——规则表 + 自动触发接线 + 质量池支出', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-g2auto-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -2083,7 +2170,7 @@ test('service: Gate2 抽查自动化（第 96 轮）——规则表 + 自动触�
   assert.ok((taskRec.budget?.used?.quality ?? 0) > 0, '评估成本计入质量池')
 })
 
-test('service: 多投票冲突/待复核为终态（第 96 轮补）——executeTree 不重复调度', async () => {
+test('service: 多投票冲突/待复核为终态——executeTree 不重复调度', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-conf-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -2100,7 +2187,7 @@ test('service: 多投票冲突/待复核为终态（第 96 轮补）——execut
   assert.equal(tree2.results.length, 0, 'review 终态 → 不再调度')
 })
 
-test('service: Gate2 通过回写能力画像（第 97 轮）——profiles/measured 随运行更新', async () => {
+test('service: Gate2 通过回写能力画像——profiles/measured 随运行更新', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-g2w-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const m = svc.model('deepseek-v4-flash')
@@ -2118,7 +2205,7 @@ test('service: Gate2 通过回写能力画像（第 97 轮）——profiles/meas
   const v2 = svc.model('deepseek-v4-flash').profiles.evaluation
   assert.equal(Math.round(v2 * 10000) / 10000, Math.round((0.8 * prev + 0.2) * 10000) / 10000, 'EMA 平滑（α=0.2）')
 })
-test('service: 多投票共识附加 Gate2 画像（第 98 轮）——敏感节点质量画像不再无源', async () => {
+test('service: 多投票共识附加 Gate2 画像——敏感节点质量画像不再无源', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-mvg2-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const parent = { session: { id: 's1', header: {} }, options: {} }
@@ -2133,15 +2220,74 @@ test('service: 多投票共识附加 Gate2 画像（第 98 轮）——敏感节
   const res = await svc.execute({ task_id: started.taskId, node_ids: ['T0.1'], multi_vote: 2 }, parent)
   assert.ok(['complete', 'review', 'conflict'].includes(res.results[0]?.status))
   assert.ok(g2Calls >= 1, '多投票共识也应自动 Gate2（' + g2Calls + ' 次）')
+  // 多投票每条真实执行应有 usage 行（成本唯一账本：此前只写 attempts——任务列表/KPI 漏计）
+  const mvUsage = svc.store.query('usage', (u) => u.taskId === started.taskId && u.kind === 'execute')
+  assert.ok(mvUsage.length >= 1, '多投票执行应有 usage 行（' + mvUsage.length + '）')
+  assert.ok(mvUsage.every((u) => u.nodeId === 'T0.1' && Number.isFinite(u.cost)), 'usage 行带节点与成本')
   const node = svc.store.get('nodes', 'T0.1')
   assert.ok(node.gate2 && Number.isFinite(node.gate2.overall), '节点 gate2 审计留痕')
   const flash = svc.model('deepseek-v4-flash')
   assert.ok((flash.measured ?? []).includes('evaluation'), 'measured 登记（质量画像有源）')
   assert.ok((flash.profiles?.evaluation ?? 0) > 0, '质量画像已写入（矩阵数据源）')
-  void orig // 真实记账路径已由第 96 轮测试覆盖（stub 下不重复验证 usage 行）
+  void orig // 真实记账路径已由测试覆盖（stub 下不重复验证 usage 行）
 })
 
-test('service: 领域维度画像（第 104 轮）——updateModelProfile 带 domain → EMA + 跨重启持久化 + 路由回退', async () => {
+test('service: decompose 能力净化——编造能力回退 general 且留痕', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cap-san-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: '测试', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['text_understanding'] }, { goal: '子2', task_type: 'extraction', capability: ['structured_extraction'] }] })
+  const leaf1 = svc.store.getNode(started.taskId, 'T0.1')
+  const leaf2 = svc.store.getNode(started.taskId, 'T0.2')
+  assert.equal(leaf1.capSanitized, true, '未知能力净化留痕')
+  assert.deepEqual(leaf1.capabilities, ['general'], '回退 general 保证路由可执行')
+  assert.ok(leaf1.rawCapabilities.includes('text_understanding'), '原始请求保留审计')
+  assert.equal(leaf2.capSanitized, undefined, '已知能力不净化')
+  assert.deepEqual(leaf2.capabilities, ['structured_extraction'])
+})
+test('service: finishPipeline 强模型终审环——recover 决策树+纠偏→复评审→终态定论/失败诊断', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-final-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? {} : undefined) })
+  // 任务 + 一叶子（complete 但未 accepted——模拟 review 拒绝）
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(started.taskId, 'T0.1'), status: 'complete' })
+  // 恢复走 recover 决策树（stub 记录调用与 fixAgentAuto 临时开启）
+  let recoverCalls = 0
+  let reviewCalls = 0
+  let fixAutoSeen = null
+  svc.recover = async (args) => {
+    recoverCalls++
+    fixAutoSeen = svc.config.fixAgentAuto
+    return { taskId: args.task_id, nodeId: args.node_id, action: 'attempt_upgrade', succeeded: true }
+  }
+  svc.review = async (args) => {
+    reviewCalls++
+    const n = svc.store.getNode(args.task_id, 'T0.1')
+    svc.store.update('nodes', { ...n, status: 'accepted', reviewed: true })
+    return { recorded: 1, decisions: [{ node_id: 'T0.1', status: 'complete' }] }
+  }
+  const r = await svc.finishPipeline(started.taskId, null)
+  assert.ok(r.upgraded.includes('T0.1'), '失败节点走恢复决策树')
+  assert.ok(recoverCalls >= 1, 'recover 被调用')
+  assert.ok(reviewCalls >= 1, '复评审（强模型仲裁）')
+  assert.equal(fixAutoSeen, true, '强制编排下纠偏子 Agent 自动启用（fixAgentAuto 临时开启）')
+  assert.equal(svc.config.fixAgentAuto, false, '结束后恢复原配置')
+  const task1 = svc.store.get('tasks', started.taskId)
+  assert.equal(task1.status, 'succeeded', '全部接受 → 成功终态')
+  // 失败路径：恢复 escalate（无恢复动作）→ 终态 failed + 诊断
+  const s2 = await svc.startTask({ goal: 'g2', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: s2.taskId, parent_id: 'T0', children: [{ goal: '子2', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(s2.taskId, 'T0.1'), status: 'complete' })
+  svc.recover = async () => ({ action: 'escalate', succeeded: false })
+  svc.review = async () => ({ recorded: 0, decisions: [] })
+  await svc.finishPipeline(s2.taskId, null)
+  const task2 = svc.store.get('tasks', s2.taskId)
+  assert.ok(task2.status === 'failed', 'escalate/无恢复→失败终态')
+  assert.ok(String(task2.failureReason ?? '').includes('未通过'), '失败诊断留痕')
+})
+test('service: 领域维度画像——updateModelProfile 带 domain → EMA + 跨重启持久化 + 路由回退', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-domain-'))
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
   const r1 = svc.updateModelProfile('deepseek-v4-flash', 'summarization', 0.9, 1, 0.001, 100, 4, 'legal')
@@ -2165,7 +2311,238 @@ test('service: 领域维度画像（第 104 轮）——updateModelProfile 带 d
   const q2 = predictQuality(m2, { taskType: 'summarization', capabilities: [] }, {})
   assert.ok(typeof q2 === 'number' && q2 === q, '无领域回退类型级（首测同锚点一致）')
 })
-test('service: 蒸馏数据集（第 103 轮，§4.13 学习链⑤）——L3 高质量输出入列/门控/限容', async () => {
+test('service: runForcedPipeline 调用链——recursive 调度走 executeTree 而非 execute', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-forced-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? {} : undefined) })
+  const trace = []
+  svc.startTask = async (args, parent) => { trace.push(['startTask', args.goal]); return { taskId: 'task-f1' } }
+  svc.decompose = (args) => { trace.push(['decompose', args.auto === true]) }
+  svc.executeTree = async (taskId, parent, args) => { trace.push(['executeTree', taskId, Boolean(args.parent)]) }
+  svc.execute = async () => { trace.push(['execute']) }
+  svc.review = async (args) => { trace.push(['review', args.auto === true]) }
+  svc.settlePolicy = (args) => { trace.push(['settlePolicy']); return { policyId: 'pol-f1' } }
+  svc.report = (args) => { trace.push(['report']); return { task: { cost: { total: 0.01 }, quality: { final: 0.9 } } } }
+  const r = await svc.runForcedPipeline('测试一下', null)
+  assert.equal(r.taskId, 'task-f1')
+  assert.deepEqual(trace.map((t) => t[0]), ['startTask', 'decompose', 'executeTree', 'review', 'settlePolicy', 'report'])
+  assert.ok(!trace.some((t) => t[0] === 'execute'), 'recursive 执行不应走 service.execute（空节点报错根因）')
+  assert.equal(r.status, 'unknown')
+  assert.equal(r.policyId, 'pol-f1')
+})
+test('service: applyRecovery 升级重执行带 skipCache——恢复不读缓存（旧结果回放=假升级）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-skipcache-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  const node = svc.store.getNode(started.taskId, 'T0.1')
+  const attempt = { id: 'att-1', taskId: started.taskId, nodeId: 'T0.1', status: 'failed', model: 'deepseek-v4-flash', tier: 'L1', failureType: 'QUALITY_FAILURE', cost: 0.001 }
+  let captured = null
+  svc.executeOneNode = async (task, n, decision, ranked, args) => { captured = args; return { status: 'complete', cost: 0.001 } }
+  svc.resolveRecoveryModel = () => svc.model('deepseek-v4-flash-vision-exp')
+  const r = await svc.applyRecovery({ action: 'attempt_upgrade', failureType: 'QUALITY_FAILURE' }, node, attempt, svc.store.get('tasks', started.taskId), null)
+  assert.equal(captured.skipCache, true, '升级重执行禁用缓存查找（真实请求）')
+  assert.ok(r.succeeded, '真实执行成功')
+})
+test('service: review 半回执兜底——评审 Agent 未覆盖节点得 incomplete/escalate 决策', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-review-fallback-'))
+  // mock llm：review-agent 输出仅回执 T0.2（模拟解析丢失/回执不全，实机 mt5zxhj1 T0.3.2/T0.3.3 悬空）
+  const llm = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: JSON.stringify({ decisions: [{ node_id: 'T0.2', status: 'incomplete', reason_code: 'missing_input', next_action: 'retry', confidence: 0.5 }] }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm : undefined) }), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { goal: '自动过节点', task_type: 'general', capability: ['general'] },
+    { goal: 'agent 回执节点', task_type: 'general', capability: ['general'] },
+    { goal: '未回执节点', task_type: 'general', capability: ['general'] }
+  ] })
+  const tid = started.taskId
+  // T0.1: complete+高质量+自检充分 → 阈值自动 accept；T0.2/T0.3: complete 但 q=0.4 → 评审列表
+  svc.store.append('attempts', { id: 'att-ok', taskId: tid, nodeId: 'T0.1', status: 'complete', model: 'deepseek-v4-flash', tier: 'L1', selfCheck: { confidence: 0.95, missing: [] }, gate0: { ok: true, violations: [] } })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'complete', quality: 0.96 })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.2'), status: 'complete', quality: 0.4 })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.3'), status: 'complete', quality: 0.4 })
+  const decisions = await svc.reviewAutoDecisions(tid, null)
+  const of = (id) => decisions.find((d) => d.node_id === id)
+  assert.equal(of('T0.1')?.source, 'auto', 'T0.1 阈值自动放行')
+  assert.equal(of('T0.1')?.next_action, 'accept')
+  assert.equal(of('T0.2')?.source, 'review-agent', 'T0.2 由评审子 Agent 回执')
+  assert.equal(of('T0.3')?.source, 'fallback', '未回执节点走兜底决策')
+  assert.equal(of('T0.3')?.status, 'incomplete')
+  assert.equal(of('T0.3')?.next_action, 'escalate', '兜底动作 escalate（安全收敛交 A）')
+})
+test('service: 主模型需求理解——refineForcedGoal 成功/回退 + 流水线透传 refined goal', async () => {
+  // ── ① refine 成功：mock llm 返回明确化目标 ──
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-goal-refine-'))
+  const llmOk = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: JSON.stringify({ goal_refined: '排查回顾并验证其他命令是否存在异常', hints: ['需要命令日志证据', '风险在验证覆盖率'], risk: 0.7 }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llmOk : undefined) }), { stateDir: dir, modelsFile: null })
+  const parent = { options: { model: 'deepseek-v4-pro' }, session: { id: 's-r', header: {} } }
+  const r1 = await svc.refineForcedGoal('检查下其他命令', parent)
+  assert.equal(r1.refined, '排查回顾并验证其他命令是否存在异常', '目标被主模型明确化')
+  assert.equal(r1.model.id, 'deepseek-v4-pro', '使用会话当前模型')
+  assert.equal(r1.risk, 0.7)
+  assert.equal(r1.hints.length, 2)
+  assert.equal(r1.source, 'session-model')
+  assert.equal(svc.store.query('usage', (u) => u.kind === 'goal-refine').length, 1, 'goal-refine 用量记账')
+  // ── ② 回退：llm 非法输出 → 原始目标、不记账 ──
+  const llmBad = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: '这不是 JSON' }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc2 = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llmBad : undefined) }), { stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-goal-fb-')), modelsFile: null })
+  const r2 = await svc2.refineForcedGoal('保持原样', parent)
+  assert.equal(r2.refined, '保持原样', '非法输出回退原始目标')
+  assert.equal(r2.source, 'fallback')
+  assert.equal(svc2.store.query('usage', (u) => u.kind === 'goal-refine').length, 0, '回退不记账')
+  // ── ③ 流水线透传：任务 goal 落 refined、input=原始、goal-refine 记账挂任务级 ──
+  const svc3 = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llmOk : undefined) }), { stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-goal-pipe-')), modelsFile: null })
+  svc3.decompose = async () => {}
+  svc3.executeTree = async () => {}
+  svc3.review = async () => ({ decisions: [] })
+  svc3.finishPipeline = async () => ({ rounds: 0, upgraded: [] })
+  svc3.settlePolicy = () => ({ policyId: null })
+  svc3.report = () => ({ cost: { total: 0 } })
+  const r3 = await svc3.runForcedPipeline('检查下其他命令', parent)
+  const task3 = svc3.store.get('tasks', r3.taskId)
+  assert.equal(task3.goal, '排查回顾并验证其他命令是否存在异常', '任务 goal 用主模型明确化后的目标')
+  assert.equal(task3.input, '检查下其他命令', 'input 保留原始文本')
+  assert.deepEqual(task3.refineHints, ['需要命令日志证据', '风险在验证覆盖率'], '理解建议落任务可观测')
+  const t0g = svc3.store.query('nodes', (n) => n.taskId === r3.taskId && n.id === 'T0')[0]?.goal
+  assert.equal(t0g, '排查回顾并验证其他命令是否存在异常', 'T0 根节点目标同步')
+  const gr = svc3.store.query('usage', (u) => u.kind === 'goal-refine')
+  assert.equal(gr.length, 1, 'goal-refine 用量记账')
+  assert.equal(gr[0].taskId, r3.taskId, '记账挂任务级（S 档明细/配额口径完整）')
+  assert.equal(r3.refined.original, '检查下其他命令')
+})
+test('service: L1 执行器档会话模型不参与需求理解——升级 S 档最强', async () => {
+  // 实机 mt60rfbr：新会话默认模型=Qwythos-9B（L1）→ 需求理解落到执行器档——监督者职责必须 L2+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-goal-l1-'))
+  const llmOk = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: JSON.stringify({ goal_refined: '明确目标', hints: [], risk: 0.5 }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llmOk : undefined) }), { stateDir: dir, modelsFile: null })
+  const parentL1 = { options: { model: 'deepseek-v4-flash' }, session: { id: 's-l1', header: {} } } // flash=L1
+  const r = await svc.refineForcedGoal('测试需求', parentL1)
+  assert.notEqual(r.model.id, 'deepseek-v4-flash', 'L1 会话模型被排除（执行器档不承担监督者理解）')
+  assert.ok(['deepseek-v4-flash-vision-exp', 'deepseek-v4-pro'].includes(r.model.id), '升级到 S 档/次强最强模型')
+  assert.notEqual(r.source, 'session-model')
+})
+test('service: review 口径与终审对齐——incomplete 决策节点不得触发 succeeded 早退', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-review-口径-'))
+  const llm = {
+    stream: async function* () {
+      // 评审子 Agent：全部判 incomplete → 有未通过决策的任务不得被置 succeeded
+      yield { type: 'text-delta', text: JSON.stringify({ decisions: [
+        { node_id: 'T0.1', status: 'incomplete', reason_code: 'no_input', next_action: 'retry', confidence: 0.4 },
+        { node_id: 'T0.2', status: 'incomplete', reason_code: 'no_data', next_action: 'retry', confidence: 0.3 }
+      ] }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm : undefined) }), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { goal: '子1', task_type: 'general', capability: ['general'] },
+    { goal: '子2', task_type: 'general', capability: ['general'] }
+  ] })
+  const tid = started.taskId
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'complete', quality: 0.4 })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.2'), status: 'complete', quality: 0.4 })
+  const r = await svc.review({ task_id: tid, auto: true }, null)
+  assert.equal(r.recorded, 2)
+  const task = svc.store.get('tasks', tid)
+  assert.notEqual(task.status, 'succeeded', 'incomplete 决策的任务不得早退 succeeded（与终审 accepted 口径一致）')
+  // 反向：全部通过（complete accept）→ succeeded
+  const llm2 = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: JSON.stringify({ decisions: [
+        { node_id: 'T0.1', status: 'complete', next_action: 'accept', confidence: 0.95 },
+        { node_id: 'T0.2', status: 'complete', next_action: 'accept', confidence: 0.95 }
+      ] }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc2 = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm2 : undefined) }), { stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-review-ok-')), modelsFile: null })
+  const st2 = await svc2.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc2.decompose({ task_id: st2.taskId, parent_id: 'T0', children: [
+    { goal: '子1', task_type: 'general', capability: ['general'] },
+    { goal: '子2', task_type: 'general', capability: ['general'] }
+  ] })
+  svc2.store.update('nodes', { ...svc2.store.getNode(st2.taskId, 'T0.1'), status: 'complete', quality: 0.4 })
+  svc2.store.update('nodes', { ...svc2.store.getNode(st2.taskId, 'T0.2'), status: 'complete', quality: 0.4 })
+  // 自动部分（accept 决策来自 review-agent 的 next_action=accept → status normalize 会为 complete）→ succeeded
+  await svc2.review({ task_id: st2.taskId, auto: true }, null)
+  assert.equal(svc2.store.get('tasks', st2.taskId).status, 'succeeded')
+})
+test('service: 评审列表排除 replaced + 会话真实模型解析', async () => {
+  // ── replaced 不再进评审（其质量由子节点体现） ──
+  const llm = {
+    stream: async function* () {
+      yield { type: 'text-delta', text: JSON.stringify({ decisions: [{ node_id: 'T0.2', status: 'incomplete', next_action: 'retry', confidence: 0.4 }] }) }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm : undefined) }), { stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-repl-')), modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [
+    { goal: '子1', task_type: 'general', capability: ['general'] },
+    { goal: '子2', task_type: 'general', capability: ['general'] }
+  ] })
+  const tid = started.taskId
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'replaced', quality: 0.2 })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.2'), status: 'complete', quality: 0.4 })
+  const decisions = await svc.reviewAutoDecisions(tid, null)
+  assert.ok(!decisions.some((d) => d.node_id === 'T0.1'), 'replaced 节点不进评审')
+  assert.ok(decisions.some((d) => d.node_id === 'T0.2'), '活动节点正常评审')
+  // ── 会话真实模型解析：request/header 最后一条（真实结构 header.config.model）优先于 options.model 快照 ──
+  const llmRefine = {
+    stream: async function* (req) {
+      const system = req.system ?? ''
+      const text = req.messages?.[0]?.content?.[0]?.text ?? ''
+      const out = /primary-model supervisor/i.test(system)
+        ? JSON.stringify({ goal_refined: '明确目标', hints: ['h1'], risk: 0.5 })
+        : JSON.stringify({ decisions: [] })
+      yield { type: 'text-delta', text: out }
+      yield { type: 'finish', reason: 'completed' }
+    }
+  }
+  const svc2 = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llmRefine : undefined) }), { stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-hdr-')), modelsFile: null })
+  // options.model=9B（创建快照）但会话已实际使用 deepseek-v4-pro/flash-vision（真实结构 header.config.model）
+  const parentHeader = {
+    options: { model: 'empero-ai/Qwythos-9B-GGUF' },
+    session: { id: 's-h', events: [
+      { type: 'request/header', time: 1787400000000, data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } } } },
+      { type: 'request/header', time: 1787400001000, data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-flash-vision-exp' } } } }
+    ] }
+  }
+  const r = await svc2.refineForcedGoal('测试', parentHeader)
+  assert.equal(r.model.id, 'deepseek-v4-flash-vision-exp', '会话最后实际使用的模型（真实聊天选择）优先')
+  // header 只有 9B（config.model 实体同 default）→ L1 仍升级 S 档最强（监督者职责不落执行器档）
+  const parentL1 = {
+    options: { model: 'empero-ai/Qwythos-9B-GGUF' },
+    session: { id: 's-h2', events: [
+      { type: 'request/header', time: 1787400002000, data: { header: { config: { provider: 'unsloth', model: 'empero-ai/Qwythos-9B-GGUF' } } } }
+    ] }
+  }
+  const r2 = await svc2.refineForcedGoal('测试', parentL1)
+  assert.notEqual(r2.model.id, 'empero-ai/Qwythos-9B-GGUF', 'header L1 模型仍升级 S 档')
+  assert.ok(['deepseek-v4-flash-vision-exp', 'deepseek-v4-pro'].includes(r2.model.id))
+})
+test('service: 蒸馏数据集（§4.13 学习链⑤）——L3 高质量输出入列/门控/限容', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-distill-'))
   // 小容量门控：maxRows=3（配置可覆盖）
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null, distillMaxRows: 3 })
@@ -2205,3 +2582,506 @@ test('service: 蒸馏数据集（第 103 轮，§4.13 学习链⑤）——L3 �
 
 
 
+
+test('service: KPI 快照——snapshotKpi 落库 + 超 200 裁剪', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-snapkpi-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const id = (svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })).taskId = 'task-snap-1'
+  const rec = svc.snapshotKpi()
+  assert.ok(rec, '快照返回记录')
+  assert.equal(rec.kind, 'global-kpi')
+  assert.ok(rec.tasks && typeof rec.tasks.total === 'number', '快照含全局 KPI 结构')
+  // 超过容量 → 裁剪到 200
+  for (let i = 0; i < 210; i++) svc.store.append('kpi', { kind: 'global-kpi', seq: i })
+  svc.snapshotKpi()
+  const rows = svc.store.query('kpi', () => true)
+  assert.ok(rows.length <= 200, `裁剪到 200（实际 ${rows.length}）`)
+})
+
+test('service: routeExplain 评分明细（覆盖）——候选按效用排序', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-routeexp-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const env = { mode: 'balanced', mqcThreshold: 0.1, risk: 0.5 }
+  const r = svc.routeExplain(svc.models, [{ nodeId: 'n', taskType: 'general', capabilities: ['general'], risk: 0.5, expected_output_tokens: 1000 }], env)
+  const rows = r.rankedByNode?.n ?? []
+  assert.ok(rows.length >= 2, '候选矩阵有排序（≥2 模型）')
+  for (let i = 1; i < rows.length; i++) assert.ok(rows[i - 1].score >= rows[i].score, '按分数降序')
+})
+
+test('service: l0Api show 单条展示（覆盖）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0show-'))
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? {
+    stream: async function* () { yield { type: 'text-delta', text: 'function run(input){ return 1 }' }; yield { type: 'finish', reason: 'completed' } }
+  } : undefined) }), { stateDir: dir, modelsFile: null })
+  // 注入一条（不跑生成：直接调用 add with code）
+  const add = await svc.l0Api('add', { name: 'counter', description: 't', keywords: ['count'], code: 'function run(input){ return 42 }', sampleInput: '{}', sampleOutput: 42, output_schema: { type: 'number' } })
+  assert.ok(add?.capability?.id, 'add 成功')
+  const shown = await svc.l0Api('show', { id: add.capability.id })
+  assert.equal(shown?.capability?.name, 'counter', 'show 返回单条')
+})
+
+test('service: finishPipeline 恢复环只计真实执行——succeeded:null/escalate 不计 upgraded', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-pipeacted-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子', task_type: 'general', capability: ['general'] }] })
+  const tid = started.taskId
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'failed', failureType: 'QUALITY_FAILURE' })
+  // recover 返回指令型（escalate, succeeded:null）——不得计 acted/upgraded
+  svc.recover = async () => ({ action: 'escalate', failureType: 'QUALITY_FAILURE', succeeded: null })
+  svc.executeTree = async () => {}
+  svc.review = async () => ({ decisions: [] })
+  const r = await svc.finishPipeline(tid, null)
+  assert.deepEqual(r.upgraded, [], 'escalate（succeeded:null）不计 upgraded')
+  const task = svc.store.get('tasks', tid)
+  assert.equal(task.status, 'failed', '无真实动作 → 终态 failed（诊断不含伪动作）')
+})
+
+
+// ─────── 审计落地（service 侧：路由样本/权重/预算再平衡/校准链） ───────
+
+test('service: 路由样本记录 + 权重应用/回滚/模式隔离', async () => {
+  const svc = makeService()
+  const finger = buildFingerprint({ task_type: 'stats', domain: 't', complexity: 0.3, risk: 0.2 })
+  svc.store.append('tasks', { id: 't1', status: 'succeeded', goal: 'g', profile: finger.features, fingerprint: finger.features, budget: { limit: 0.05, split: {}, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0.002, quality: 0, emergency: 0 } } })
+  svc.store.append('nodes', { id: 'T0.1', taskId: 't1', parentId: 'T0', type: 'executor', status: 'complete', taskType: 'stats', capabilities: [], quality: 0.9 })
+  svc.store.append('attempts', { id: 'a1', taskId: 't1', nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'complete', fromCache: false, precheck: false })
+  const n = svc.recordRoutingSamples(svc.store.get('tasks', 't1'), svc.store.taskNodes('t1'), svc.store.query('attempts', (a) => a.taskId === 't1'))
+  assert.equal(n, 1, '样本落库')
+  const row = svc.store.load('routing_samples')[0]
+  assert.equal(row.modelId, 'deepseek-v4-flash')
+  assert.equal(row.success, 1)
+  assert.ok(row.estimatedQuality > 0, '预估质量随路由特征记录')
+  assert.ok(row.cost >= 0)
+  // 缓存命中的节点不产生样本（无真实调用）
+  svc.store.append('nodes', { id: 'T0.2', taskId: 't1', parentId: 'T0', type: 'executor', status: 'complete', taskType: 'stats' })
+  svc.store.append('attempts', { id: 'a2', taskId: 't1', nodeId: 'T0.2', model: 'deepseek-v4-flash', status: 'complete', fromCache: true })
+  const n2 = svc.recordRoutingSamples(svc.store.get('tasks', 't1'), svc.store.taskNodes('t1'), svc.store.query('attempts', (a) => a.taskId === 't1'))
+  assert.equal(n2, 1, '仅真实执行节点产出（缓存节点被剔除）')
+  assert.equal(svc.store.load('routing_samples').length, 2)
+  // 权重应用/回滚：首次无 prev；再次应用 prev=上一版；rollback 恢复
+  assert.throws(() => svc.setRoutingWeights('balanced', { q: 'x' }), /非法/, '非法权重拒绝')
+  const app1 = svc.setRoutingWeights('balanced', { q: 0.6, s: 0.4, r: 0.1, c: 0.3, l: 0.2, f: 0.05 }, 'test')
+  assert.equal(app1.prev, null, '首次应用无 prev')
+  assert.equal(svc._routingWeightsFor('balanced').q, 0.6, '生效权重可读')
+  assert.equal(svc._routingWeightsFor('costFirst'), null, '模式隔离')
+  const app2 = svc.setRoutingWeights('balanced', { q: 0.5, s: 0.4, r: 0.1, c: 0.3, l: 0.2, f: 0.05 }, 'test')
+  assert.equal(app2.prev.weights.q, 0.6, 'prev=上一版')
+  const rb = svc.rollbackRoutingWeights()
+  assert.equal(rb.weights.q, 0.6, '回滚到上一版')
+})
+
+test('service: 预算再平衡接线——终态回收/共享池 grant/支出转移/STOP 禁转', () => {
+  const svc = makeService()
+  const b = { limit: 0.05, split: {}, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0.034, quality: 0, emergency: 0 } }
+  svc.store.append('tasks', { id: 't1', status: 'succeeded', budget: b })
+  const rec = svc.reclaimBudget(svc.store.get('tasks', 't1'))
+  assert.ok(rec > 0, '终态回收>0（exec 剩余 0.001 → 回收 0.0005）')
+  assert.ok(Math.abs(svc.sharedPoolBalance() - rec) < 1e-9, '共享池=账本派生')
+  assert.equal(svc.reclaimBudget(svc.store.get('tasks', 't1')), 0, '幂等（已回收不再扣）')
+  // grant：新任务启动注资 exec 容量 + 账本留痕
+  const b2 = { limit: 0.05, split: {}, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0, quality: 0, emergency: 0 } }
+  const g = svc.grantSharedBudget('t2', b2)
+  assert.ok(g > 0 && g <= rec, '注资不超过余额')
+  assert.equal(b2.limit, Math.round((0.05 + g) * 1e6) / 1e6, 'limit 同步上调')
+  assert.equal(svc.sharedPoolBalance(), Math.round((rec - g) * 1e6) / 1e6, 'grant 扣减余额')
+  // _budgetSpend：exec 满 → 从 plan 转移（账本 transfer）
+  const b3 = { limit: 0.05, split: {}, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0.035, quality: 0, emergency: 0 } }
+  svc.store.append('tasks', { id: 't3', status: 'running', budget: b3 })
+  assert.ok(svc._budgetSpend('t3', b3, 'exec', 0.002), 'exec 满 → plan 转移后支出成功')
+  const ledger = svc.store.query('budget_transfers', (r) => r.taskId === 't3')
+  assert.equal(ledger.length, 1)
+  assert.equal(ledger[0].kind, 'transfer')
+  // 硬约束：degraded（STOP-3 口）禁转移
+  const b4 = { limit: 0.05, split: {}, pools: { plan: 0.005, exec: 0.035, quality: 0.005, emergency: 0.005 }, used: { plan: 0, exec: 0.035, quality: 0, emergency: 0 } }
+  svc.store.append('tasks', { id: 't4', status: 'running', degraded: true, budget: b4 })
+  assert.equal(svc._budgetSpend('t4', b4, 'exec', 0.002), false, 'degraded 期禁转移')
+  assert.equal(svc.store.query('budget_transfers', (r) => r.taskId === 't4').length, 0)
+})
+
+test('service: 校准链——review 矛盾样本记录/去重/calibrationSamplesOf 注入列表', async () => {
+  const svc = makeService()
+  const parent = { session: { id: 's', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '拆分', profile: { task_type: 'struct_output', domain: 't', complexity: 0.3, risk: 0.2, quality_requirement: 0.9, budget_limit: 0.1, capability: ['structured_extraction'] } }, parent)
+  const taskId = started.taskId
+  svc.store.append('nodes', { id: 'T0.1', taskId, parentId: 'T0', type: 'executor', status: 'complete', taskType: 'struct_output', capabilities: ['structured_extraction'], goal: '历史合同审查', selfCheck: {} })
+  // 自检置信充分（overall≥0.8）但评审拒绝 → 乐观偏差样本
+  svc.store.append('attempts', { id: 'a1', taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', status: 'complete', selfCheck: { completed: 1, missing: 0, confidence: 0.85, evidence: 'e' } })
+  const r1 = await svc.review({ task_id: taskId, decisions: [{ node_id: 'T0.1', status: 'incomplete', next_action: 'retry', reason_code: 'miss' }] }, parent)
+  assert.equal(r1.recorded, 1)
+  const cal = svc.store.load('evaluator_calibration')
+  assert.equal(cal.length, 1, '样本落库')
+  assert.equal(cal[0].kind, 'review-vs-selfcheck')
+  assert.equal(cal[0].evalVerdict.met, true)
+  assert.equal(cal[0].taskType, 'struct_output')
+  // 去重：同 任务×节点×类型 不重复追加
+  await svc.review({ task_id: taskId, decisions: [{ node_id: 'T0.1', status: 'ambiguous', next_action: 'escalate' }] }, parent)
+  assert.equal(svc.store.load('evaluator_calibration').length, 1)
+  // 注入列表（同 taskType 优先）
+  const { calibrationSamplesOf } = await import('../lib/engine/calibration.js')
+  const got = calibrationSamplesOf(svc.store, { taskType: 'struct_output', limit: 5 })
+  assert.ok(got.length === 1 && got[0].taskType === 'struct_output')
+})
+
+test('service: 重启后结算差分以持久化基线恢复——不重记整段会话累计（防双计）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-settle-restart-'))
+  let tu = { uncachedInputTokens: 100, outputTokens: 10, cacheReadTokens: 50, cacheWriteTokens: 0 }
+  const agents = { list: () => [{ session: { id: 'sess-r' }, options: { model: 'deepseek-v4-flash-vision-exp' } }] }
+  const proj = { stateOf: (s, k) => (k === 'tokenUsage' ? tu : undefined) }
+  const make = () => {
+    const s = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+    s.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'agents' ? agents : n === 'sessionProjections' ? proj : undefined) }
+    return s
+  }
+  // 首轮：内存链为空 → 基线即会话累计
+  const svc = make()
+  assert.equal(svc.settleSessionUsage(), 1)
+  const first = svc.store.query('usage', (u) => u.kind === 'conversation').at(-1)
+  assert.equal(first.tokens.input, 150)
+  assert.equal(first.cumulative.input, 150, '行应带绝对累计快照（差分锚点）')
+  // 模拟重启：新实例（内存差分链为空）→ 沿用持久化 cumulative 基线
+  tu = { uncachedInputTokens: 170, outputTokens: 20, cacheReadTokens: 60, cacheWriteTokens: 0 } // 累计 input=230
+  const svc2 = make()
+  assert.equal(svc2.settleSessionUsage(), 1, '重启后仍应记账')
+  const second = svc2.store.query('usage', (u) => u.kind === 'conversation').at(-1)
+  assert.equal(second.tokens.input, 80, '重启后增量 = 新累计 230 − 旧累计 150，而非整段 230（此前双计）')
+  assert.equal(second.tokens.output, 10)
+  assert.equal(second.cumulative.input, 230)
+  const total = svc2.store.query('usage', (u) => u.kind === 'conversation').reduce((s, u) => s + u.tokens.input, 0)
+  assert.equal(total, 230, 'Σ diff = 当前累计（无双计）')
+})
+
+test('service: 旧行无 cumulative——退化基线=历史 diff 求和（少计不双计，链条自愈）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-settle-legacy-'))
+  // 手工写入一条"修复前"旧行（无 cumulative 字段）
+  const legacy = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  legacy.store.append('usage', { id: 'u0', role: 'A', kind: 'conversation', sessionId: 'sess-legacy', tokens: { input: 150, output: 10, cached: 50 }, cost: 0.002, model: 'deepseek-v4-flash-vision-exp', tier: 'L1', estimated: false, at: new Date().toISOString(), label: 'conversation usage' })
+  let tu = { uncachedInputTokens: 170, outputTokens: 20, cacheReadTokens: 60, cacheWriteTokens: 0 }
+  const agents = { list: () => [{ session: { id: 'sess-legacy' }, options: { model: 'deepseek-v4-flash-vision-exp' } }] }
+  const proj = { stateOf: (s, k) => (k === 'tokenUsage' ? tu : undefined) }
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'agents' ? agents : n === 'sessionProjections' ? proj : undefined) }
+  assert.equal(svc.settleSessionUsage(), 1)
+  const rows = svc.store.query('usage', (u) => u.kind === 'conversation')
+  assert.equal(rows.length, 2)
+  assert.equal(rows[1].tokens.input, 80, '旧行退化基线=历史 diff 求和 150 → 增量 80 而非 230（保守少计）')
+})
+
+test('service: A 调用入预算池——start 记入 plan 池（kind→pool 映射；此前不入池）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-apool-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's-pool1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'x', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  const task = svc.store.get('tasks', started.taskId)
+  assert.ok(task.budget.used.plan > 0, 'A start 成本应入计划池（0.05 预算下 start 单次可达，此前不入池：' + task.budget.used.plan + '）')
+  assert.ok(task.budget.used.plan <= task.budget.pools.plan + 0.01, '未超出过转移后值（溢出经再平衡转移，不抛错）')
+})
+
+test('service: 90% 锁兜底 guard——锁定态 exec 大额不 spend 不转移；阈值下小额豁免', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-lockguard-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  // usageRatio=0.9 → highCostLocked；exec 池余量 0.05（无 guard 时会走 transfer 链成功）
+  const b = createBudget(1, { exec: 0.95, plan: 0.01, quality: 0.02, emergency: 0.02 })
+  b.used.exec = 0.9
+  assert.equal(svc._budgetSpend('t-lock', b, 'exec', 0.001), false, '锁内 exec 大额拦截')
+  assert.equal(svc.store.query('budget_transfers', (r) => r.taskId === 't-lock').length, 0, '锁定态不转移（留盈余池）')
+  // 小额（< highCostLockMinAmount 0.0005）→ 免审支出（Gate2 L1 量级）
+  assert.equal(svc._budgetSpend('t-lock', b, 'exec', 0.0001), true, '阈值下小额豁免')
+  assert.equal(b.used.exec, 0.9 + 0.0001)
+  // 非 exec 池不受锁（A 监督/评估不阻断）
+  assert.equal(svc._budgetSpend('t-lock', b, 'quality', 0.001), true, 'quality 池不受锁')
+})
+
+test('service: A 入池失败不阻断——预算极小且无可转移时 start 照常完成', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-apool2-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's-pool2', header: {} }, options: {} }
+  // budget_limit 极小：plan 池不足且各池几乎无盈余 → start 入池失败仅告警，任务创建不中断
+  const started = await svc.startTask({ goal: 'x', profile: { task_type: 'general', budget_limit: 0.001 } }, parent)
+  const task = svc.store.get('tasks', started.taskId)
+  assert.equal(task.status, 'running', '任务照常创建（入池失败不阻断）')
+})
+
+test('service: Gate2/review 7 维写入分维画像——dims_profile 累积 + 全0跳过 + 零模型安全', () => {
+  const svc = makeService()
+  const m = svc.model('deepseek-v4-flash')
+  svc.dimsWriteback(m.id, 'evaluation', ['evaluation'], { correctness: 0.92, completeness: 0.88, instruction_following: 0.9, consistency: 0.9, groundedness: 0.91, format_validity: 0.95, safety: 0.93 })
+  const after = svc.model('deepseek-v4-flash')
+  assert.equal(after.dims_profile?.evaluation?.evaluation?.correctness?.n, 1, 'dims_profile 写入（n=1）')
+  // 全 0 dims 视为缺失 → 不污染（n 不变）
+  svc.dimsWriteback(m.id, 'evaluation', ['evaluation'], { correctness: 0, completeness: 0, instruction_following: 0, consistency: 0, groundedness: 0, format_validity: 0, safety: 0 })
+  assert.equal(svc.model('deepseek-v4-flash').dims_profile.evaluation.evaluation.correctness.n, 1, '全 0 跳过')
+  // null 模型安全跳过
+  assert.equal(svc.dimsWriteback(null, 'evaluation', ['evaluation'], { correctness: 0.9 }).updated, false)
+})
+
+test('service: 动态能力自注册——阈值（n≥3 且均值≥0.6）达标才注册，跨任务类型隔离，目录同步' , () => {
+  const svc = makeService()
+  const m = svc.model('deepseek-v4-flash')
+  const dims = { correctness: 0.9, completeness: 0.9, instruction_following: 0.9, consistency: 0.9, groundedness: 0.9, format_validity: 0.9, safety: 0.9 }
+  // 2 次（n=2）未达标
+  svc.dimsWriteback(m.id, 'coding', ['pdf_extract'], dims)
+  svc.dimsWriteback(m.id, 'coding', ['pdf_extract'], dims)
+  assert.deepEqual(svc.dynamicCapabilitiesOf(m.id), {}, 'n<3 不注册（防噪）')
+  // 第 3 次达标
+  svc.dimsWriteback(m.id, 'coding', ['pdf_extract'], dims)
+  const dyn = svc.dynamicCapabilitiesOf(m.id)
+  assert.deepEqual(dyn, { coding: ['pdf_extract'] }, 'n≥3 且均值达标 → (taskType,cap) 注册')
+  // 目录同步（decompose 净化保留前提）+ 幂等
+  assert.ok(svc.capabilityCatalog().includes('pdf_extract'), '达标能力同步进自定义目录')
+  svc.dimsWriteback(m.id, 'coding', ['pdf_extract'], dims)
+  assert.equal(svc.loadCustomCapabilities().filter((c) => c.name === 'pdf_extract').length, 1, '目录同步幂等')
+  // 均值不达标不注册；跨任务类型隔离（finance 画像不影响 coding 清单）
+  const weak = { correctness: 0.2, completeness: 0.2, instruction_following: 0.2, consistency: 0.2, groundedness: 0.2, format_validity: 0.2, safety: 0.2 }
+  svc.dimsWriteback(m.id, 'finance', ['weak_cap'], weak)
+  svc.dimsWriteback(m.id, 'finance', ['weak_cap'], weak)
+  svc.dimsWriteback(m.id, 'finance', ['weak_cap'], weak)
+  assert.equal(svc.dynamicCapabilitiesOf(m.id).finance, undefined, '均值低不注册')
+  assert.deepEqual(svc.dynamicCapabilitiesOf(m.id).coding, ['pdf_extract'], '跨任务类型隔离（原清单不变）')
+})
+
+test('service: review dims 回写——complete+有效 dims 写分维画像；缺 dims 照常工作', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-revdims-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's-rvd', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '评价', profile: { task_type: 'evaluation', budget_limit: 0.05, capability: ['evaluation'] } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '评价', task_type: 'evaluation', capability: ['evaluation'], input: 'x' }] })
+  // 节点 complete + finalModel（模拟执行过）
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'complete', finalModel: 'deepseek-v4-flash', taskType: 'evaluation', capabilities: ['evaluation'] })
+  const m = svc.model('deepseek-v4-flash')
+  const before = svc.model('deepseek-v4-flash').dims_profile?.evaluation?.evaluation?.correctness?.n ?? 0
+  // 带 dims 的决策 → 回写
+  await svc.review({ task_id: started.taskId, decisions: [{ node_id: 'T0.1', status: 'complete', next_action: 'accept', confidence: 0.9, dims: { correctness: 0.85, completeness: 0.8, instruction_following: 0.85, consistency: 0.85, groundedness: 0.8, format_validity: 0.9, safety: 0.9 } }] }, parent)
+  assert.equal(svc.model('deepseek-v4-flash').dims_profile?.evaluation?.evaluation?.correctness?.n, before + 1, 'review dims 回写（' + (before + 1) + '）')
+  // 缺 dims 的决策 → 照常工作（不抛错，另外一节点接受）
+  svc.store.update('nodes', { id: 'T0.2', taskId: started.taskId, status: 'complete', finalModel: 'deepseek-v4-flash' })
+  await svc.review({ task_id: started.taskId, decisions: [{ node_id: 'T0.2', status: 'complete', next_action: 'accept', confidence: 0.9 }] }, parent)
+  assert.equal(svc.store.get('nodes', 'T0.2').status, 'accepted', '缺 dims 照常接受')
+})
+
+test('service: resetState——删文件+清内存+重装静态注册表+立即 DSH 动态发现（无需重启）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-resetstate-'))
+  const llm = {
+    listProviders: () => [{ id: 'deepseek-official' }, { id: 'unsloth' }],
+    listModels: (provider) => provider === 'unsloth'
+      ? [{ id: 'Qwen3.5-9B-GGUF', name: 'Qwen3.5 9B GGUF' }, { id: 'fresh-local-model', name: 'Fresh' }]
+      : [{ id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }]
+  }
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'llm' ? llm : undefined) }
+  const parent = { session: { id: 's-rs', header: {} }, options: {} }
+  await svc.startTask({ goal: 'old', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  assert.ok(svc.store.query('tasks', () => true).length >= 1, '有任务记录')
+  // 全量重置
+  const r = await svc.resetState()
+  assert.ok(r.removed.includes('tasks.jsonl'), '状态文件已删')
+  assert.equal(svc.store.query('tasks', () => true).length, 0, '内存 store 为空（不再显示旧任务）')
+  assert.ok(r.discovered >= 1, 'reset 后立即动态发现（' + r.discovered + '）')
+  // 新发现模型入列（静态注册表之外的 unsloth 模型）
+  const found = svc.models.find((m) => m.id === 'fresh-local-model')
+  assert.ok(found, '重置后从 DSH 重新发现模型（fresh-local-model 入列）')
+  // 后续 append 不回流旧实体
+  await svc.startTask({ goal: 'new', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  assert.equal(svc.store.query('tasks', (t) => t.goal === 'old').length, 0, '旧任务不回流')
+})
+
+test('service: refreshModelsIfStale——超 intervalMs 才重发现（防抖），未超时不重复拉', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-stale-'))
+  let listCalls = 0
+  const llm = {
+    listProviders: () => [{ id: 'p' }],
+    listModels: () => { listCalls += 1; return [{ id: `m${listCalls}`, name: 'm' }] }
+  }
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.ctx = { logger: { info() {}, warn() {}, error() {}, debug() {} }, get: (n) => (n === 'llm' ? llm : undefined) }
+  // 初始发现（装载时语义）
+  await svc.discoverModels()
+  const first = listCalls
+  assert.ok(first >= 1)
+  // 未超 24h → false（不重复拉）
+  svc._discoveredAt = new Date().toISOString()
+  assert.equal(svc.refreshModelsIfStale(24 * 3600 * 1000), false, '未超时跳过')
+  assert.equal(listCalls, first, '未超时不拉取')
+  // 拖旧 25h → true（拉取一次）
+  svc._discoveredAt = new Date(Date.now() - 25 * 3600 * 1000).toISOString()
+  assert.equal(svc.refreshModelsIfStale(24 * 3600 * 1000), true, '过期触发刷新')
+  await new Promise((r) => setTimeout(r, 30)) // 等待 fire-and-forget 拉取完成
+  assert.ok(listCalls > first, '过期后重新发现')
+})
+// 断链修复 + 口径修正 + 占位落地
+
+test('service: 漂移自动复评断链修复——await 消费真实用例列表并真实调用 LLM', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-drift-see-'))
+  const llm = fakeLlm(['{"result":"ok","summary":"答案"}', '{"correctness":0.9,"completeness":0.9,"instruction_following":0.9,"consistency":0.9,"groundedness":0.9,"format_validity":0.9,"safety":0.9}'])
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? llm : undefined) }), { stateDir: dir, modelsFile: null, driftAutoReeval: false })
+  // 排队：直接挂 autoReeval（漂移检测公式在 updateModelProfile 单测覆盖，此处验复评消费）
+  const m = svc.model('deepseek-v4-flash')
+  m.autoReeval = { taskType: 'summarization', delta: -0.12, at: new Date().toISOString() }
+  svc.evalCasesApi = async () => ({ ok: true, cases: [{ id: 'c1', task_type: 'summarization', goal: 'G1', input: 'I1', expected: 'E1' }], userCases: [], defaultCases: [] })
+  const r = await svc._runDriftReeval(m)
+  assert.ok(r && typeof r.ok === 'boolean', '返回复评结果（此前恒 null——async 未 await 队列被清空）')
+  // 关键断链断言：用例列表被真实消费 → 发起 2 次 LLM 调用（此前 0 次、队列被静默清空）
+  assert.equal(llm.calls.length, 2, '被评+评判各一次真实调用')
+  assert.match(JSON.stringify(llm.calls[0] ?? {}), /G1/, '提示词使用真实用例 goal')
+  assert.equal('autoReeval' in svc.model('deepseek-v4-flash'), false, '出队')
+  const ov = svc.loadProfileOverrides()
+  assert.equal(ov['deepseek-v4-flash']?.autoReeval, undefined, '队列持久化已删除')
+  assert.ok(ov['deepseek-v4-flash']?.autoReevalAt, '冷却起点保留（24h 防重排）')
+})
+
+test('service: 漂移复评失败计数——第 1 次计 1 持久化，第 2 次放弃出队', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-drift-fail-'))
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? {
+    stream: async function* () { throw new Error('provider-boom') }
+  } : undefined) }), { stateDir: dir, modelsFile: null, driftAutoReeval: false })
+  const m = svc.model('deepseek-v4-flash')
+  m.autoReeval = { taskType: 'summarization', delta: -0.12, at: new Date().toISOString() }
+  svc.evalCasesApi = async () => ({ ok: true, cases: [{ id: 'c1', task_type: 'summarization', goal: 'G', input: 'I', expected: 'E' }], userCases: [], defaultCases: [] })
+  // 中途异常路径（回写抛错）触发失败计数——LLM 网络错误在 chat 层已化为 ok:false 结果（走完成路径）
+  svc.updateModelProfile = () => { throw new Error('write-boom') }
+  // 第 1 次：失败计数 1 随队持久化（重启后继续计）
+  const r1 = await svc._runDriftReeval(m)
+  assert.equal(r1, null)
+  const ov1 = svc.loadProfileOverrides()
+  assert.equal(ov1['deepseek-v4-flash']?.autoReeval?.failures, 1, '第 1 次失败计数持久化')
+  assert.equal(svc.model('deepseek-v4-flash').autoReeval.failures, 1, '内存同计')
+  // 第 2 次：达到阈值 2 → 放弃（出队 + 持久化删除——防每 5 分钟 settle 空耗真实调用）
+  const r2 = await svc._runDriftReeval(svc.model('deepseek-v4-flash'))
+  assert.equal(r2, null)
+  assert.equal(svc.model('deepseek-v4-flash').autoReeval, undefined, '放弃出队')
+  assert.equal(svc.loadProfileOverrides()['deepseek-v4-flash']?.autoReeval, undefined, '持久化同步删除')
+})
+
+test('service: 动态发现模型——去重回写 models.yaml + 画像回写落地（A2/F0）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-dynreg-'))
+  const yml = path.join(dir, 'models.yaml')
+  fs.copyFileSync(path.resolve('config/models.yaml'), yml)
+  const llm = { listProviders: () => [{ id: 'unsloth' }], listModels: () => [{ id: 'dyn-reg-9B' }] }
+  const ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const svc = new CortexService(ctx, { stateDir: dir, modelsFile: yml })
+  await svc.discoverModels()
+  // F0：新发现条目去重追加进 models.yaml + 即刻并入静态注册表
+  const yml2 = yaml.load(fs.readFileSync(yml, 'utf8')) || {}
+  assert.ok((yml2.models ?? []).some((e) => e.id === 'dyn-reg-9B'), '已并入 models.yaml')
+  assert.equal((yml2.models ?? []).filter((e) => e.id === 'dyn-reg-9B').length, 1, '无重复')
+  assert.ok(svc._baseModels.some((m) => m.id === 'dyn-reg-9B'), '重装 base 后立即静态参与')
+  // A2：画像回写落地（此前 _baseModels-only → static-not-found 静默丢失）
+  const up = svc.updateModelProfile('dyn-reg-9B', 'summarization', 0.8, 1, 0.001, 100, 1, null)
+  assert.ok(up.updated === true, '动态模型评测回写落地（' + JSON.stringify(up) + '）')
+  const ov = svc.loadProfileOverrides()
+  assert.equal(typeof ov['dyn-reg-9B']?.profiles?.summarization, 'number', '回写持久化')
+  // 二次发现幂等（条目已静态 → 不再发现/不重复追加）
+  const d2 = await svc.discoverModels()
+  assert.equal(d2.length, 0, '已静态注册的条目不再重复发现')
+  assert.equal(fs.readFileSync(yml, 'utf8').split('dyn-reg-9B').length - 1, 1, '文件仅出现一次')
+})
+
+test('service: 动态模型重启恢复——画像+启停经发现后重放（A2）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-dynrestore-'))
+  const yml = path.join(dir, 'models.yaml')
+  fs.copyFileSync(path.resolve('config/models.yaml'), yml)
+  const llm = { listProviders: () => [{ id: 'unsloth' }], listModels: () => [{ id: 'dyn-rst-9B' }] }
+  const ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const svc1 = new CortexService(ctx, { stateDir: dir, modelsFile: yml })
+  await svc1.discoverModels()
+  svc1.updateModelProfile('dyn-rst-9B', 'general', 0.77, 1, 0.001, 120, 1, null)
+  const dis = svc1.setModelEnabled('dyn-rst-9B', false)
+  assert.equal(dis.status, 'disabled', '动态模型可被禁用（此前 model not found）')
+  // 重启（新实例、同 stateDir/yml/llm）：构造时 _discovered 为空 → 发现后重放
+  const svc2 = new CortexService(ctx, { stateDir: dir, modelsFile: yml, settleIntervalMs: 0 })
+  await svc2.discoverModels()
+  const m2 = svc2.model('dyn-rst-9B')
+  assert.ok(m2, '重启后模型仍在（已静态化）')
+  assert.equal(m2.status, 'disabled', '启停状态重启恢复')
+  // EMA（α=0.2，基准 0.65）：0.65×0.8 + 0.77×0.2 = 0.674
+  assert.ok(Math.abs((m2.profiles?.general ?? 0) - 0.674) < 1e-3, '画像重启恢复（发现后重放，EMA 口径 ' + m2.profiles?.general + '）')
+})
+
+test('service: applyRecovery RETRY_PROMPT 透传 fixPrompt + upgrade（A3）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-fixpt-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', complexity: 0.5, risk: 0.3, quality_requirement: 0.85, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  const node = svc.store.getNode(started.taskId, 'T0.1')
+  const attempt = { id: 'att-fp', taskId: started.taskId, nodeId: 'T0.1', status: 'failed', model: 'deepseek-v4-flash', tier: 'L1', cost: 0.001 }
+  let captured = null
+  svc.executeOneNode = async (task, n, decision, ranked, args, budget, parent, maxParallel, mode, degraded, replay) => {
+    captured = replay
+    return { status: 'complete', cost: 0.001 }
+  }
+  svc.resolveRecoveryModel = () => svc.model('deepseek-v4-flash-vision-exp')
+  const r = await svc.applyRecovery({ action: 'retry_prompt', fixPrompt: '请输出 JSON 字符串格式', failureType: 'QUALITY_FAILURE' }, node, attempt, svc.store.get('tasks', started.taskId), null)
+  assert.equal(captured.promptInject, '请输出 JSON 字符串格式', 'fixPrompt 透传执行器（此前被丢弃）')
+  assert.equal(captured.upgrade, true, '恢复重跑 attempt 标升级')
+  assert.equal(r.succeeded, true)
+  assert.equal(r.nodePatch.fixApplied, true, '纠偏成功留痕')
+})
+
+test('service: recover HUMAN 决策后失败 attempts 标 critical（A4）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-crit-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'failed', failureType: 'QUALITY_FAILURE', taskType: 'general', type: 'executor', goal: '子1' })
+  for (let i = 0; i < 3; i++) {
+    svc.store.append('attempts', { id: 'att-c' + i, taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', failureType: 'QUALITY_FAILURE', cost: 0.001, critical: false, multi: false, repeat: false, voteIndex: 0 })
+  }
+  const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, null)
+  assert.equal(r.action, 'human', 'attemptCount≥3 → HUMAN 决策')
+  const atts = svc.store.query('attempts', (a) => a.taskId === started.taskId)
+  assert.ok(atts.length === 3 && atts.every((a) => a.critical === true), '无自动恢复手段的失败全部标 critical（' + JSON.stringify(atts.map((a) => a.critical)) + '）')
+})
+
+test('service: 强制编排中途失败——任务终态化 failed + T0 留痕 + 错误含任务 id（A6）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-forced-fail-'))
+  const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? {} : undefined) }), { stateDir: dir, modelsFile: null })
+  svc.refineForcedGoal = async () => { throw new Error('refine-boom') }
+  await assert.rejects(() => svc.runForcedPipeline('再检查一次日志', null), /任务 task-.*强制编排中途失败/, '错误消息带任务 id 可审计')
+  const tasks = svc.store.query('tasks', () => true)
+  assert.equal(tasks.length, 1, '任务存在')
+  assert.equal(tasks[0].status, 'failed', '任务终态化（此前恒 running 等 4h 僵尸巡检）')
+  assert.match(String(tasks[0].failureReason ?? ''), /refine-boom/, 'failureReason 含根因')
+  const t0 = svc.store.getNode(tasks[0].id, 'T0')
+  assert.equal(t0.status, 'failed', 'T0 根节点留痕可定位失败点')
+  // 幂等：重试不重复终态化（已 failed 不再改写）——新建任务照常
+  await assert.rejects(() => svc.runForcedPipeline('再检查一次日志', null))
+  const tasks2 = svc.store.query('tasks', () => true)
+  assert.equal(tasks2.length, 2, '新任务另行创建')
+})
+
+test('service: review 缺失节点——已落决策保留 + 任务 failed 而非僵尸运行（E3）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-rev-ghost-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'complete', taskType: 'general', type: 'executor', goal: '子1' })
+  svc.store.append('attempts', { id: 'att-gh', taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'complete', selfCheck: { completed: ['x'], missing: [], confidence: 0.9 } })
+  // 决策 1 个合法 + 1 个幽灵节点
+  const r = await svc.review({ task_id: started.taskId, decisions: [
+    { node_id: 'T0.1', status: 'complete' },
+    { node_id: 'ghost-node', status: 'complete' }
+  ] }, null)
+  const decs = svc.store.query('decisions', () => true)
+  assert.equal(decs.length, 1, '合法决策已落库（幽灵项不抛裸错、不使全部回滚）')
+  const task = svc.store.get('tasks', started.taskId)
+  assert.equal(task.status, 'failed', '任务终态化 failed（此前抛错且恒 running）')
+  assert.match(String(task.failureReason ?? ''), /ghost-node/, 'failureReason 含缺失节点')
+  assert.ok(r, 'review 正常返回')
+})
+
+test('service: 图片任务路由闭环——图像输入未声明能力时路由 need 并入 image_analysis（D1）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-imgroute-'))
+  // 有 image_analysis 的模型：vision-exp（静态声明）；无：deepseek-v4-flash
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: path.resolve('config/models.yaml') })
+  const node = { id: 'n-img', taskType: 'summarization', capabilities: ['summarization'], input: 'data:image/png;base64,iVBOR', type: 'executor', taskId: 't1', risk: 0.4, expected_output_tokens: 500, goal: '看图总结' }
+  const task = { id: 't1', profile: { expected_output_tokens: 500 } }
+  // 动态路由：文本模型被过滤 → 选中模型必须声明 image_analysis
+  const r = svc.routeNodeOne(node, {}, {}, task)
+  const chosen = svc.model(r.decision.chosen)
+  assert.ok(chosen.capabilities.includes('image_analysis'), '选中模型含 image_analysis（' + r.decision.chosen + '）')
+  assert.notEqual(r.decision.chosen, 'deepseek-v4-flash', '纯文本模型不得路由')
+  // 显式 force_models 不受影响（用户指定优先——过滤前 return）
+  const forced = svc.routeNodeOne(node, {}, { force_models: ['deepseek-v4-flash'] }, task)
+  assert.equal(forced.decision.mode, 'forced', 'force_models 仍是确定通路')
+  assert.equal(forced.decision.chosen, 'deepseek-v4-flash', '显式指定照常发请求（守卫/恢复兜底）')
+})

@@ -5,9 +5,12 @@
 #   tier               —— L0(工具/规则) / L1(小模型) / L2(中模型) / L3(强模型)
 #   capabilities       —— 能力标签（与节点 decompose 时声明的 capability 匹配做候选过滤）
 #   price              —— 单价（美元 / 1K tokens）；deepseek-official 按官方定价折算（2026-08-22）：
-#                        官方人民币价（api-docs.deepseek.com/zh-cn/quick_start/pricing）÷ 折算基准汇率 6.74；
+#                        官方人民币价（api-docs.deepseek.com/zh-cn/quick_start/pricing）÷ 折算基准汇率 6.74
+#                        （6.74 = 定价推导基准，见 lib/rate.js FX_DERIVE_BASE_RATE——非展示汇率；展示按 lib/rate.js 运行时兑率）；
 #                        官方：输入未命中 ¥1.5/M(flash·vision) ¥4.5/M(pro)、缓存命中 ¥0.05/M、输出 ¥4.5/M ¥13.5/M(pro)；
 #                        高峰时段(北京 9-12/14-18) ×2，周末全天谷价；cachedPer1k = 官方缓存命中价折算
+#                        峰谷倍率由插件配置 peakPricing 指定（缺省 enabled:true，A 与执行器/子模型统一口径；
+#                        multiplier/windows 可配；周末谷价豁免 weekendOff）
 #   latencyP95Ms       —— 95 分位延迟（路由评分与延迟硬约束）
 #   successRate/failureRate —— 成功率（评分 S 分量）与失败率（惩罚 F 分量）
 #   defaultQuality     —— 无画像时的缺省质量
@@ -38,7 +41,7 @@ models:
     provider: deepseek-official
     tier: L2
     status: active
-    # 第 71 轮：媒体维度独立标签 image_analysis（图像分析）——图片任务按能力精确过滤
+    # 媒体维度独立标签 image_analysis（图像分析）——图片任务按能力精确过滤
     #（此前只能近似挂 document_analysis；音视频维度 audio_video_analysis 暂无模型声明，矩阵显示为空）
     capabilities: [extraction, structured_extraction, classification, document_analysis, image_analysis, general]
     price: { inputPer1k: 0.0002226, outputPer1k: 0.0006677, cachedPer1k: 0.0000074 }
@@ -76,7 +79,7 @@ models:
   # ── 第三方本地模型（unsloth studio，OpenAI 兼容端点 127.0.0.1:8888） ──
   # 本地推理成本近似为算力成本（远低于云端）；质量画像可经 cortex_evaluate 运行后自动回写校准。
   # 未在此列出的 unsloth 模型由动态发现（ctx.llm.listModels）自动纳入路由（排除列表除外）。
-  # ── 工具模型（第 60 轮：用户指定；第 83 轮：本地服务升级 Qwythos v2（mmproj 视觉）→ 网关 id 变更）──
+  # ── 工具模型（用户指定；本地服务升级 Qwythos v2（mmproj 视觉）→ 网关 id 变更）──
   - id: empero-ai/Qwythos-9B-GGUF
     provider: unsloth
     tier: L1
@@ -132,3 +135,174 @@ models:
       classification: 0.84
       summarization: 0.76
       general: 0.74
+  # ── 动态发现去重回写（同步自 DSH llm 目录，已并入静态注册表） ──
+  - id: empero-ai/Qwen3.8-9B-GGUF
+    provider: unsloth
+    tier: L1
+    status: active
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general]
+    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+    profiles:
+      classification: 0.78
+      structured_extraction: 0.72
+      summarization: 0.68
+      rewrite: 0.7
+      evaluation: 0.66
+      general: 0.65
+
+  - id: protoLabsAI/Ornith-1.5-9B-MTP-GGUF
+    provider: unsloth
+    tier: L1
+    status: active
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general]
+    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+    profiles:
+      classification: 0.74
+      structured_extraction: 0.68
+      summarization: 0.64
+      rewrite: 0.66
+      evaluation: 0.62
+      general: 0.63
+
+  - id: MiMo-V2.5-Pro
+    provider: chaosuan
+    tier: L2
+    status: active
+    capabilities: ["extraction","structured_extraction","classification","document_analysis","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.78
+    maxOutputTokens: 2048
+  - id: Kimi-K3
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: DeepSeek-V4-Flash-0731
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: SCNet-Max
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: Kimi-K2.7-Code
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: DeepSeek-V4-Pro-0813
+    provider: chaosuan
+    tier: L2
+    status: active
+    capabilities: ["extraction","structured_extraction","classification","document_analysis","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.78
+    maxOutputTokens: 2048
+  - id: GLM-5.2
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: Qwen3.7-Max
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: Kimi-K2.7-Base
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: GLM-5.3
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: MiniMax-M3
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+  - id: Qwen3.8-Max
+    provider: chaosuan
+    tier: L1
+    status: active
+    capabilities: ["classification","structured_extraction","rewrite","summarization","evaluation","general"]
+    price: {"inputPer1k":0.000002,"outputPer1k":0.000006,"cachedPer1k":4e-7}
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048

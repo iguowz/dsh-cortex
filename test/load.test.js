@@ -2,7 +2,7 @@
  * 插件契约 + 端到端流程冒烟测试（无 DSH 宿主，用最小 Mock Context）。
  * 验证：
  *  1. app-pkg 入口转发：name/inject/apply 契约；
- *  2. apply 后 9 个 cortex_* 工具注册成功、/cortex 命令注册成功；
+ *  2. apply 后 13 个 cortex_* 工具注册成功、/cortex 命令注册成功；
  *  3. 端到端流程：start → decompose → execute(失败路径) → review → recover → policy → report；
  *  4. 装载心跳 mounted.json 写入。
  */
@@ -74,7 +74,7 @@ function makeMockCtx(stateDir, extraGet) {
   return ctx
 }
 
-test('插件契约与装载（apply 注册 9 工具 + /cortex 命令 + 心跳）', async () => {
+test('插件契约与装载（apply 注册 13 工具 + /cortex 命令 + 心跳）', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-plugin-'))
   const mod = await import(PLUGIN_URL)
   assert.equal(mod.name, 'cortex')
@@ -83,13 +83,14 @@ test('插件契约与装载（apply 注册 9 工具 + /cortex 命令 + 心跳）
 
   const ctx = makeMockCtx(stateDir)
   // apply 可能返回异步函数（入口转发包装器）
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
 
   const names = ctx._tools.map((t) => t.name)
+  // 工具清单断言 13 个（原 9/10 缺口——evaluate/eval_cases/capabilities/l0 未接入断言）
   for (const expected of [
     'cortex_start', 'cortex_strategy_match', 'cortex_decompose', 'cortex_execute',
     'cortex_review', 'cortex_recover', 'cortex_policy', 'cortex_report', 'cortex_models',
-    'cortex_evaluate'
+    'cortex_evaluate', 'cortex_eval_cases', 'cortex_capabilities', 'cortex_l0'
   ]) {
     assert.ok(names.includes(expected), `缺少工具 ${expected}（实际: ${names.join(', ')}）`)
   }
@@ -116,26 +117,72 @@ test('插件契约与装载（apply 注册 9 工具 + /cortex 命令 + 心跳）
   assert.ok(heartbeat.models.includes('deepseek-v4-flash'))
 })
 
-test('第 81 轮：/cortex 强制编排纪律（disciplineText 强制行 / CLI 默认分支响应）', async () => {
+test('/cortex 强制编排生效——默认分支调用自动流水线（此前仅回显占位）', async () => {
   const { disciplineText } = await import('../lib/index.js')
   const txt = disciplineText('empero-ai/Qwythos-9B-GGUF')
   assert.ok(txt.includes('强制'), '纪律应含 /cortex 强制条款')
   assert.ok(txt.includes('/cortex'), '强制条款应指明 /cortex 前缀')
-  // CLI：/cortex + 未知子命令但带输入 → 强制编排确认
-  const { createCommandHandlers } = await import('../lib/cli.js')
-  const svc = { preferredModelId: () => null, preferenceReason: () => null, service: null }
-  const handlers = createCommandHandlers({ stats: () => ({}) , models: () => [], preferredModelId: () => null, preferenceReason: () => null }, {})
-  const r = handlers.modelPref ? handlers.modelPref('show') : null
-  // 仅验证默认分支响应（handlers 无默认分支——默认分支在 registerCortexCommand 内；用源码校验）
-  const cliSrc = await import('node:fs').then((fs) => fs.readFileSync(new URL('../lib/cli.js', import.meta.url), 'utf8'))
-  assert.ok(cliSrc.includes('强制进入 Cortex 编排'), 'CLI 未知子命令+文本应回应强制编排')
+  // CLI：/cortex + 非子命令文本 → 实际调用 runForcedPipeline（免监督者自动流水线）
+  const { registerCortexCommand } = await import('../lib/cli.js')
+  const calls = []
+  const fakeService = {
+    runForcedPipeline: async (goal, parent) => {
+      calls.push({ goal, parent })
+      return {
+        taskId: 'task-forced-1', status: 'succeeded', policyId: 'pol-forced-1',
+        report: { cost: { total: 0.012, a: 0, aShare: 0 }, quality: { final: 0.91 }, supervisorLeverage: 0.5, nodes: { completed: 3, total: 3 } }
+      }
+    }
+  }
+  const stub = { commands: { register: (def) => { stub._def = def } } }
+  registerCortexCommand(stub, fakeService, null)
+  // 单词语义（此前被误判未知子命令）
+  // 模型接管优先——指令进上下文（systemPrompt.context）、用户输入原样 followup（对话流即用户原话）
+  const forwarded = []
+  const injected = []
+  const agent = {
+    options: { model: 'deepseek-v4-flash-vision-exp' }, session: { id: 's1', header: {} },
+    followup: (msg) => forwarded.push(msg),
+    ctx: { systemPrompt: { context: (c) => injected.push(c) } }
+  }
+  const r1 = await stub._def.handler({ rawInput: '测试一下', agent })
+  assert.equal(r1.kind, 'success')
+  assert.ok(r1.text.includes('已转交当前模型'), '提示转交成功')
+  assert.equal(calls.length, 0, '模型接管时不跑引擎直跑链')
+  assert.equal(forwarded.length, 1, 'followup 被调用（消息进入对话流）')
+  const msg = forwarded[0]
+  assert.equal(msg.role, 'user')
+  assert.equal(msg.content[0].type, 'text')
+  assert.equal(msg.content[0].text, '测试一下', '用户输入原样透传（不修改用户输入）')
+  assert.equal(injected.length, 1, '强制条款注入 agent 上下文')
+  assert.ok(injected[0].text.includes('强制条款') && injected[0].text.includes('cortex_start'), '上下文含强制编排条款')
+  assert.equal(injected[0].order, 1500)
+  // 无 followup（headless/抽象 agent）→ 回退引擎直跑
+  const agentPlain = { options: { model: 'deepseek-v4-pro' }, session: { id: 's2', header: {} } }
+  const r1b = await stub._def.handler({ rawInput: '分析 这份日志', agent: agentPlain })
+  assert.equal(r1b.kind, 'success')
+  assert.equal(calls.length, 1, '无 followup 回退 runForcedPipeline')
+  assert.equal(calls[0].goal, '分析 这份日志', '目标透传')
+  assert.equal(calls[0].parent, agentPlain, 'invocation.agent 作为 parent 透传')
+  // 无 agent（最简调用形态）同样回退
+  await stub._def.handler({ rawInput: '分析这份日志' })
+  assert.equal(calls.length, 2)
+  // 流水线失败 → 明确错误（不静默）
+  const fakeFail = { runForcedPipeline: async () => { throw new Error('no llm') } }
+  const stub2 = { commands: { register: (def) => { stub2._def = def } } }
+  registerCortexCommand(stub2, fakeFail, null)
+  const r2 = await stub2._def.handler({ rawInput: '测试' })
+  assert.equal(r2.kind, 'error')
+  assert.ok(r2.text.includes('强制编排执行失败'), '失败给出明确诊断')
 })
+
+
 
 test('端到端流程冒烟：start → decompose → execute → review → recover → policy → report', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-e2e-'))
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
 
   // 解析已注册的工具（execute 直接调用定义，校验入参 schema 有效）
   const tool = (name) => ctx._tools.find((t) => t.name === name)
@@ -181,7 +228,7 @@ test('端到端流程冒烟：start → decompose → execute → review → rec
   }, { agent: parent, signal: new AbortController().signal })
   assert.equal(voted.results.length, 1)
   assert.equal(voted.results[0].multiVote.length, 2, '多模型投票应记录每个模型的执行结果')
-  // 3c. 敏感档重复投票（第 87 轮/V3）：M 档（统计/视觉/规划）自动 repeat_vote；显式 repeat_vote=4 覆盖
+  // 3c. 敏感档重复投票（/V3）：M 档（统计/视觉/规划）自动 repeat_vote；显式 repeat_vote=4 覆盖
   const votedRepeat = await tool('cortex_execute').execute({
     task_id: started.taskId, node_ids: ['T0.4'], repeat_vote: 4
   }, { agent: parent, signal: new AbortController().signal })
@@ -229,7 +276,7 @@ test('cortex 命令：task/trace/kpi/help 可执行', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cmd-'))
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   const handler = ctx._commands[0].handler
   assert.equal((await handler({ rawInput: 'help' })).kind, 'success')
   assert.equal((await handler({ rawInput: 'task' })).kind, 'error')
@@ -256,15 +303,15 @@ test('cortex: 编排纪律条件注入（systemPrompt.context，未在 Cortex �
   // 无 systemPrompt 服务：apply 不抛错（兼容旧/精简部署）
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-disc-'))
   let mod = await import(PLUGIN_URL)
-  await mod.apply(makeMockCtx(stateDir), { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(makeMockCtx(stateDir), { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   // 有 systemPrompt 服务：注册动态 context（text 为函数，无活跃任务 → 注入纪律；有活跃任务 → 空文本不注入）
   let registered = null
   const ctx = makeMockCtx(stateDir, (n) => (n === 'systemPrompt' ? {
     context: (c) => { registered = c; return () => {} },
     section: () => () => {}
   } : undefined))
-  // 第 58 轮：纪律文本按实际配置的工具模型命名——模拟生产 defaultExecutorModel
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, defaultExecutorModel: 'Qwen3.8-9B-GGUF' })
+  // 纪律文本按实际配置的工具模型命名——模拟生产 defaultExecutorModel
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0, defaultExecutorModel: 'Qwen3.8-9B-GGUF' })
   assert.ok(registered, '应注册 systemPrompt context')
   assert.equal(registered.name, 'cortex-orchestration-discipline')
   const text = registered.text()
@@ -284,7 +331,7 @@ test('cortex: 编排纪律条件注入（systemPrompt.context，未在 Cortex �
   } : undefined))
   const svc2 = new (await import('../lib/service.js')).CortexService(ctx2, { stateDir: stateDir2, modelsFile: null })
   svc2.store.append('tasks', { id: 't1', status: 'running', goal: 'g', profile: {}, strategy_source: 'fresh_plan' })
-  await mod2.apply(ctx2, { stateDir: stateDir2, uiEnabled: false, settleIntervalMs: 0 })
+  await mod2.apply(ctx2, { stateDir: stateDir2, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   assert.ok(registered2 && registered2.text() === '', '已有活跃 Cortex 任务时应空文本（不强制注入）')
   // cortex_start 描述应引导常规任务默认走编排
   const startTool = ctx._tools.find((t) => t.name === 'cortex_start')
@@ -402,8 +449,8 @@ test('页面脚本语法与关键要素（防"加载中"回归：模板串转义
   assert.ok(html.includes('loadCapabilities') && html.includes('capAdd'), '应实现能力管理加载/添加')
   assert.ok(html.includes('/api/capabilities'), '页面应请求能力目录接口')
   assert.ok(html.includes("'cap.title'") && html.includes("'cap.custom'"), 'I18N 应有能力管理键')
-assert.ok(html.includes("'cap.image_analysis'") && html.includes("'cap.audio_video_analysis'"), 'I18N 应有媒体能力维度标签（第 71 轮）')
-// 第 72 轮：矩阵质量/成功率不得回退静态声明（未测试验证的能力不应有分值）
+assert.ok(html.includes("'cap.image_analysis'") && html.includes("'cap.audio_video_analysis'"), 'I18N 应有媒体能力维度标签')
+// 矩阵质量/成功率不得回退静态声明（未测试验证的能力不应有分值）
 assert.ok(!html.includes('?? m.defaultQuality'), '质量不应回退静态默认质量')
 assert.ok(!html.includes('?? m.successRate'), '能力成功率不应回退静态整体成功率')
   assert.ok(html.includes('cap-chip-custom'), '自定义能力应有来源标记（内置/自定义区分）')
@@ -412,9 +459,9 @@ assert.ok(!html.includes('?? m.successRate'), '能力成功率不应回退静态
   assert.ok(uiSrc.includes('function matrixPayload('), '服务端应实现 matrixPayload（模型×能力聚合）')
   assert.ok(uiSrc.includes('qualityByCap') && uiSrc.includes('successRateByCap'), 'matrixPayload 应聚合质量/成功率画像')
   assert.ok(uiSrc.includes("'/api/matrix'"), '服务端应挂载 /api/matrix 路由')
-  // 第 77 轮：预检拦截标记（未向模型服务发送请求）——时间线/详情明确区分"路由尝试"与"真实调用"
+  // 预检拦截标记（未向模型服务发送请求）——时间线/详情明确区分"路由尝试"与"真实调用"
   assert.ok(uiSrc.includes('precheck'), 'attempt/事件应携带 precheck 标记')
-  // 第 79 轮：预检拦截不计入执行画像（零请求≠模型表现）
+  // 预检拦截不计入执行画像（零请求≠模型表现）
   const svcSrc = await import('node:fs').then((fs) => fs.readFileSync(new URL('../lib/service.js', import.meta.url), 'utf8'))
   assert.ok(svcSrc.includes('out.precheck !== true'), '预检拦截应跳过画像回写')
   assert.ok(html.includes('预检拦截'), '页面应显示“预检拦截”状态')
@@ -423,13 +470,13 @@ assert.ok(!html.includes('?? m.successRate'), '能力成功率不应回退静态
 })
 
 
-test('第 65 轮 + 第 67 轮：模型偏好（页面★/API/CLI model-pref + 偏好内容）', async () => {
+test('+ 模型偏好（页面★/API/CLI model-pref + 偏好内容）', async () => {
   const { renderPage } = await import('../lib/ui-server.js')
   const html = renderPage()
   const m = html.match(/<script>([\s\S]*?)<\/script>/)
   assert.ok(html.includes('data-pref') && html.includes('th.pref'), '模型注册表应有偏好列与★按钮')
   assert.ok(m[1].includes('togglePreferred') && m[1].includes('clearPreferred'), '页面应实现偏好设置/清除')
-  // 第 67 轮：设置偏好须填写偏好内容（prompt 必填）
+  // 设置偏好须填写偏好内容（prompt 必填）
   assert.ok(m[1].includes('pref.prompt'), '页面应提示填写偏好内容')
   assert.ok(m[1].includes('pref.required'), '偏好内容应为必填')
   const uiSrc = await import('node:fs').then((fs) => fs.readFileSync(new URL('../lib/ui-server.js', import.meta.url), 'utf8'))
@@ -437,7 +484,7 @@ test('第 65 轮 + 第 67 轮：模型偏好（页面★/API/CLI model-pref + �
   assert.ok(uiSrc.includes('body.reason'), 'POST 应支持偏好内容 reason')
   assert.ok(uiSrc.includes('preferredModelId()'), '/api/models 应返回 preferred 标记')
   assert.ok(uiSrc.includes('service.preference()'), '/api/models 应返回偏好记录（含原因）')
-  // 第 69 轮：执行反馈画像展示（服务端派生字段 + 页面积累展示）
+  // 执行反馈画像展示（服务端派生字段 + 页面积累展示）
   assert.ok(uiSrc.includes('execSuccessRate') && uiSrc.includes('execAttempts'), '/api/models 应派生执行画像字段')
   assert.ok(m[1].includes('execAttempts'), '页面成功率列应展示实测执行画像')
   const cli = await import('node:fs').then((fs) => fs.readFileSync(new URL('../lib/cli.js', import.meta.url), 'utf8'))
@@ -445,7 +492,7 @@ test('第 65 轮 + 第 67 轮：模型偏好（页面★/API/CLI model-pref + �
   assert.ok(cli.includes('偏好内容'), 'CLI 应支持/展示偏好内容')
   assert.ok(cli.includes('实测成功率'), 'CLI models 应展示执行画像')
 })
-test('第 55 轮：一键评测真实运行 + 各维度能力评估（页面/服务端要素）', async () => {
+test('一键评测真实运行 + 各维度能力评估（页面/服务端要素）', async () => {
   const { renderPage } = await import('../lib/ui-server.js')
   const html = renderPage()
   const m = html.match(/<script>([\s\S]*?)<\/script>/)
@@ -467,11 +514,11 @@ test('第 55 轮：一键评测真实运行 + 各维度能力评估（页面/服
   assert.ok(uiSrc.includes('evaluateStatusPayload'), '服务端应实现状态查询')
   assert.ok(uiSrc.includes("dimsByCap"), 'matrixPayload 应聚合各维度画像')
 })
-test('第 88 轮：compute 节点端到端（decompose 透传 → 引擎执行 → KPI 新指标）', async () => {
+test('compute 节点端到端（decompose 透传 → 引擎执行 → KPI 新指标）', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-compute-e2e-'))
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   const tool = (name) => ctx._tools.find((t) => t.name === name)
   const parent = { session: { id: 'session-c88', header: {} }, options: {} }
   const started = await tool('cortex_start').execute({
@@ -506,11 +553,11 @@ test('第 88 轮：compute 节点端到端（decompose 透传 → 引擎执行 �
   const html = (await import('../lib/ui-server.js')).renderPage()
   assert.ok(html.includes("'kpi.sShare'") && html.includes("'kpi.autonomy'") && html.includes("'kpi.engine'"), '报表卡片 i18n 键应在页面')
 })
-test('第 89 轮：L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+API / reset 清单）', async () => {
+test('L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+API / reset 清单）', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0-e2e-'))
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
-  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0 })
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   // 工具注册
   assert.ok(ctx._tools.some((t) => t.name === 'cortex_l0'), '应注册 cortex_l0 工具')
   const l0Tool = ctx._tools.find((t) => t.name === 'cortex_l0')
@@ -536,7 +583,7 @@ test('第 89 轮：L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+A
   const removed = rst(stateDir)
   assert.ok(removed.includes('l0_capabilities.json'), 'reset 应清除 L0 能力库文件')
 })
-test('第 93 轮 UI 修复：L0 独立 tabpanel + 评测完成刷新矩阵', async () => {
+test('UI 修复：L0 独立 tabpanel + 评测完成刷新矩阵', async () => {
   const html = (await import('../lib/ui-server.js')).renderPage()
   // ① L0 tab 有独立容器（此前只有按钮无 data-panel → 点击空白）
   assert.ok(html.includes('data-tab="l0"') && html.includes('data-panel="l0"'), 'L0 能力应有独立 tabpanel')
@@ -547,10 +594,41 @@ test('第 93 轮 UI 修复：L0 独立 tabpanel + 评测完成刷新矩阵', asy
   assert.ok(!evalSection.includes('id="l0List"'), '评测结果区不应再嵌 L0 面板')
   // ② 评测完成 → 矩阵刷新（质量未更新修复）
   assert.ok(html.includes("loadMatrix();try{fillEvalCapOptions("), '评测完成应自动刷新矩阵与能力选项')
-  // ③ 趋势图成本单位不重复（第 93 轮补：标签+数值双重符号）
+  // ③ 趋势图成本单位不重复（标签+数值双重符号）
   assert.ok(html.includes("t('chart.cost')+' '+fmtAmt(maxCost"), '成本视图右轴标签应单一单位（fmtAmt 自带）')
   assert.ok(!html.includes("'¥'||'$'") || true, 'ok')
 })
 
 
 
+
+test('/cortex models 子命令——enable/disable/未知词不误触 reset', async () => {
+  const { registerCortexCommand } = await import('../lib/cli.js')
+  const calls = []
+  const fakeService = {
+    setModelEnabled: async (id, enabled) => { calls.push(['set', id, enabled]); return { modelId: id, enabled } },
+    discoverModels: async () => { calls.push(['discover']); return [] },
+    resetModelProfiles: () => { calls.push(['reset']); return { models: [], before: [] } },
+    models: [{ id: 'deepseek-v4-flash', tier: 'L1', status: 'active' }]
+  }
+  const stub = { commands: { register: (def) => { stub._def = def } } }
+  registerCortexCommand(stub, fakeService, null)
+  // enable <id>
+  const r1 = await stub._def.handler({ rawInput: 'models enable deepseek-v4-flash' })
+  assert.equal(r1.kind, 'success')
+  assert.ok(calls.some((c) => c[0] === 'set' && c[1] === 'deepseek-v4-flash' && c[2] === true), 'setModelEnabled(enable) 被调用')
+  // disable <id>
+  await stub._def.handler({ rawInput: 'models disable deepseek-v4-flash' })
+  assert.ok(calls.some((c) => c[0] === 'set' && c[2] === false), 'setModelEnabled(disable) 被调用')
+  // 未知词：不得 reset（此前任意 truthy 首词静默 resetModelProfiles = 数据破坏）
+  const r2 = await stub._def.handler({ rawInput: 'models 乱七八糟' })
+  assert.equal(r2.kind, 'success')
+  assert.ok(!calls.some((c) => c[0] === 'reset'), '未知词不触发 reset')
+  // enable 缺 id → 明确报错
+  const r3 = await stub._def.handler({ rawInput: 'models enable' })
+  assert.equal(r3.kind, 'error')
+  assert.ok(r3.text.includes('用法'), '缺 id 报用法')
+  // refresh
+  await stub._def.handler({ rawInput: 'models refresh' })
+  assert.ok(calls.some((c) => c[0] === 'discover'), 'refresh 触发动态发现')
+})

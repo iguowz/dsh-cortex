@@ -46,6 +46,39 @@ export interface CortexConfig {
   maxReplan?: number
   maxRetryPerNode?: number
   maxUpgrade?: number
+  /** 第 121 轮：DEFAULT_CONFIG 剩余配置面补全（审计——原 d.ts 仅覆盖 ~20 键） */
+  /** 监督路由模式：costFirst | balanced | qualityFirst | strongest */
+  strongestModel?: string
+  /** 质量优先节点自动回退（双结果一致性） */
+  qualityFirstAuto?: boolean
+  /** 敏感档自动多投票（M/S）次数；1=关闭 */
+  sensibleVotes?: number
+  /** L0 自动化：auto 时统计/文本节点自动引擎化 */
+  l0AutoGenerate?: boolean
+  /** S 档配额（maxCallsPerNode/maxCostPerTask/maxCostRatio） */
+  sTierQuota?: { maxCallsPerNode?: number; maxCostPerTask?: number; maxCostRatio?: number }
+  /** 策略连续失败降级阈值（模板表现回环） */
+  policyDegradeAfterFailures?: number
+  /** Gate2 自动抽查：sensitivity（敏感节点）| all | none */
+  gate2Auto?: 'sensitivity' | 'all' | 'none'
+  /** Gate2 自动抽查最低质量目标（缺省 0.85） */
+  gate2AutoMinQuality?: number
+  /** 强制编排/恢复环纠偏子 Agent 自动启用 */
+  fixAgentAuto?: boolean
+  /** 蒸馏集最小质量阈值（缺省 0.9） */
+  distillMinQuality?: number
+  /** 蒸馏集最大行数（缺省 40） */
+  distillMaxRows?: number
+  /** 预算池分配（plan/exec/quality/emergency） */
+  budgetSplit?: Record<string, number>
+  /** prompt 版本（缓存键/审计） */
+  promptVersion?: string
+  /** knowledge 版本（缓存键/审计） */
+  knowledgeVersion?: string
+  /** 第 125 轮（看门狗）：调度 tick 间隔（毫秒；缺省 30000，0=禁用——测试豁免） */
+  watchdogTickMs?: number
+  /** 看门狗配置覆盖（WATCHDOG_DEFAULTS 平铺：ticksMs/maxInjectPerTick/maxEvalsPerTick/evalGraceMs/skipThrottleMs/runKeep/maxRounds/metThreshold/intervalSeconds/transcriptMaxMessages/transcriptMaxChars） */
+  watchdog?: Record<string, number | boolean>
 }
 
 export const name = 'cortex'
