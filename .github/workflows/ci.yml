@@ -56,8 +56,10 @@ jobs:
         run: npm install
 
       - name: Publish
-        run: npm publish --access public
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not set — skipping publish (configure secrets.NPM_TOKEN to enable)"; exit 0
+          fi
+          npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        continue-on-error: true
-        if: ${{ secrets.NPM_TOKEN != '' }}
