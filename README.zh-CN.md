@@ -35,7 +35,7 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 
 `dsh plugin` 是受支持的方式：它把本包安装到 profile，且因为本包声明了 `dsh.bundle.patch`（=`cordis.patch.yml`），会被**自动追加到 `dsh.profile.bundles`**——下次启动即生效，无需手动编辑任何 profile 文件。
 
-**从 npm 安装（已发布 — v0.2.0）：**
+**从 npm 安装（已发布 — v0.2.1）：**
 
 ```bash
 # 作为依赖安装插件包

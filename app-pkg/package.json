@@ -1,7 +1,7 @@
 {
   "name": "cortex",
   "description": "dsh-cortex 插件入口转发包（动态读取 rollout.json 指向当前 rollout）",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "exports": {
     ".": "./index.js",
