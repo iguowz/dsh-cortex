@@ -3166,3 +3166,149 @@ test('service: 模型价格——resetModelPrices / 非法价 / 未注册拒绝 
   assert.equal(svc.model(id).priceSource, 'user', 'resetModelProfiles 不清价格覆盖')
   assert.equal(svc.model(id).price.inputPer1k, 0.07)
 })
+
+test('service: deficiencyClass 分流——QUALITY/PROMPT=SOFT，能力/瞬时/拆分=HARD，完成被拒=SOFT', () => {
+  const svc = makeService()
+  assert.equal(svc.deficiencyClass({ failureType: 'QUALITY_FAILURE' }, {}), 'SOFT', '质量不达标=软缺陷')
+  assert.equal(svc.deficiencyClass({ failureType: 'PROMPT_FAILURE' }, {}), 'SOFT', '指令可修正=软缺陷')
+  assert.equal(svc.deficiencyClass({ failureType: 'MODEL_FAILURE' }, {}), 'HARD', '能力不足=硬失败')
+  assert.equal(svc.deficiencyClass({ failureType: 'TRANSIENT' }, {}), 'HARD', '瞬时异常=硬失败')
+  assert.equal(svc.deficiencyClass({ failureType: 'TASK_DECOMPOSITION_FAILURE' }, {}), 'HARD', '拆分=硬失败')
+  assert.equal(svc.deficiencyClass({ failureType: 'CONTEXT_FAILURE' }, {}), 'HARD', '上下文=硬失败')
+  // 完成但被门控拒且无显式分类 → 保守软缺陷
+  assert.equal(svc.deficiencyClass({ status: 'failed' }, { stopReason: 'completed' }), 'SOFT')
+  assert.equal(svc.deficiencyClass({}, {}), 'NONE', '无失败不受影响')
+})
+
+test('service: selectBetterModel——≥当前 tier、active、能力覆盖，更优者优先', () => {
+  const svc = makeService()
+  const better = svc.selectBetterModel({ capabilities: ['general'] }, 'deepseek-v4-flash')
+  assert.ok(better, '应选出更优模型')
+  assert.ok(['deepseek-v4-pro', 'deepseek-v4-flash-vision-exp'].includes(better.id), '在同级或更高 tier 选优（' + better.id + '）')
+  // 当前已是 L3 顶档 → 无更优同级但仍有其它 active 模型（同级高分）
+  // 当前已是 L3 顶档且无其它 L3 同级 → 返回 null（软纠偏回退同模型；更优切换交由硬恢复升级/换模型兜底）
+  const top = svc.selectBetterModel({ capabilities: ['general'] }, 'deepseek-v4-pro')
+  assert.equal(top, null, '顶档无更优候选 → null')
+})
+
+test('service: 软缺陷 3 次委派循环——先同模型、再更优模型、第 3 次封顶；硬失败不占额度', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-softloop-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  // 软缺陷失败节点（QUALITY_FAILURE）
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'failed', failureType: 'QUALITY_FAILURE', taskType: 'general', type: 'executor', goal: '子1', capabilities: ['general'] })
+  svc.store.append('attempts', { id: 'att-s', taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', failureType: 'QUALITY_FAILURE' })
+  const seen = []
+  svc.fixSuggestion = async () => ({ action: 'retry_prompt', detail: 'fix x', agent: 'prov', source: 'test' })
+  svc.applyRecovery = async (decision, n, attempt, task, p) => { seen.push({ action: decision.action, targetModel: decision.targetModel ?? null, softIndex: decision.softIndex ?? null }); return { succeeded: false, status: 'failed', cost: 0, nodePatch: { status: 'failed' } } }
+  // 第 1 次软纠偏：同模型（targetModel 缺省）
+  let r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(seen[0].action, 'retry_prompt', '软纠偏走 retry_prompt')
+  assert.equal(seen[0].targetModel, null, '第 1 次纠偏用同模型（不换）')
+  assert.equal(svc.store.getNode(started.taskId, 'T0.1').softDelegations, 1)
+  // 第 2 次软纠偏：切换更优模型
+  await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.ok(seen[1].targetModel, '第 2 次纠偏换更优模型（' + seen[1].targetModel + '）')
+  assert.equal(svc.store.getNode(started.taskId, 'T0.1').softDelegations, 2)
+  // 第 3 次：达封顶 → escalate（不再自动重跑）
+  r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(r.action, 'escalate', '软纠偏达上限 → 升级 A')
+})
+
+test('service: 硬失败（瞬时/能力）走类型恢复，不消耗软纠偏额度', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-hardsplit-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'failed', failureType: 'TRANSIENT', taskType: 'general', type: 'executor', goal: '子1', capabilities: ['general'], depth: 1 })
+  svc.store.append('attempts', { id: 'att-h', taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', failureType: 'TRANSIENT', stopReason: 'timeout' })
+  const seen = []
+  svc.applyRecovery = async (decision, n, attempt, task, p) => { seen.push({ action: decision.action }); return { succeeded: false, status: 'failed', cost: 0, nodePatch: { status: 'failed' } } }
+  const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(r.action, 'retry', '瞬时错误走既有 retry（类型恢复）')
+  assert.ok(seen[0].action === 'retry', '硬失败不进入软纠偏（decision 来自 decideRecovery）')
+  assert.equal(svc.store.getNode(started.taskId, 'T0.1').softDelegations, undefined, '硬失败不消耗软纠偏额度')
+
+})
+
+test('service: 定时同步重载静态注册表——refreshModelsIfStale 吸收 config/models.yaml 新增模型且保留持久化覆盖', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-reload-'))
+  const mf = path.join(dir, 'models.yaml')
+  fs.writeFileSync(mf, [
+    'models:',
+    '  - id: base-model',
+    '    provider: deepseek-official',
+    '    tier: L1',
+    '    status: active',
+    '    capabilities: [general]',
+    '    price: { inputPer1k: 0.0002, outputPer1k: 0.0006, cachedPer1k: 0.00005 }',
+    '    latencyP95Ms: 2000',
+    '    successRate: 0.9',
+    '    failureRate: 0.1',
+    '    defaultQuality: 0.7',
+    '    maxOutputTokens: 2048',
+    '    profiles: { general: 0.7 }',
+    ''
+  ].join('\n'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: mf })
+  assert.ok(svc.model('base-model'), '装载基础模型')
+  assert.equal(svc.model('added-model'), null, '初始不含新增模型')
+  // 模拟运行中静态配置变更：追加一个模型到 config/models.yaml
+  fs.appendFileSync(mf, '\n  - id: added-model\n    provider: unsloth\n    tier: L1\n    status: active\n    capabilities: [general]\n    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }\n    latencyP95Ms: 30000\n    successRate: 0.95\n    failureRate: 0.05\n    defaultQuality: 0.65\n    maxOutputTokens: 2048\n    profiles: { general: 0.65 }\n')
+  // 价格覆盖（持久化）先设好，验证重载后仍回放生效
+  svc.setModelPrice('base-model', { inputPer1k: 0.01, outputPer1k: 0.02 })
+  // 定时同步：距上次发现已过期 → 触发重载静态注册表（此前只刷动态发现、不读静态文件）
+  svc._discoveredAt = '2000-01-01T00:00:00.000Z'
+  const triggered = svc.refreshModelsIfStale(0)
+  assert.ok(triggered, '过期即触发同步')
+  const added = svc.model('added-model')
+  assert.ok(added, '定时同步吸收新增静态模型')
+  assert.equal(added.tier, 'L1')
+  assert.equal(added.provider, 'unsloth')
+  assert.ok(svc.model('base-model'), '同步不丢原有模型')
+  assert.equal(svc.model('base-model').price.inputPer1k, 0.01, '价格覆盖在定时重载后仍生效')
+})
+
+test('service: 同步模型不覆盖既有画像/能力矩阵——重新发现保留已积累画像/执行反馈/能力矩阵', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-preserve-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const llm = {
+    listProviders: () => ['unsloth'],
+    listModels: async () => [{ id: 'Qwen3.5-9B-GGUF', name: 'Qwen3.5 9B GGUF' }]
+  }
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  // 预置已积累画像/执行反馈/能力矩阵的动态模型
+  const heur = heuristicModelEntry('unsloth', { id: 'Qwen3.5-9B-GGUF', name: 'Qwen3.5 9B GGUF' })
+  svc._discovered = [{ ...heur, profiles: { general: 0.9, classification: 0.88 }, measured: ['general', 'classification'], dims_profile: { general: { correctness: 0.9 } }, exec: { attempts: 5, complete: 4 }, successRate: 0.9 } ]
+  svc._discoveredAt = new Date().toISOString()
+  // 再次同步（重新发现）——不得用启发式默认覆盖既有画像/能力矩阵
+  await svc.discoverModels()
+  const m = svc.model('Qwen3.5-9B-GGUF')
+  assert.ok(m, '模型存在')
+  assert.equal(m.profiles?.general, 0.9, '保留画像（不被启发式覆盖）')
+  assert.ok((m.measured ?? []).includes('general'), '保留能力矩阵已测标记')
+  assert.equal(m.exec?.attempts, 5, '保留执行反馈')
+  assert.deepEqual(m.dims_profile?.general, { correctness: 0.9 }, '保留维度能力画像')
+})
+
+test('service: 注册表版本 registryVersion——同步/重置/发现都会自增（能力矩阵缓存据此失效）', async () => {
+  const svc = makeService()
+  const v0 = svc.registryVersion()
+  // 定时同步（过期触发）：重载静态注册表 → 版本自增
+  svc._discoveredAt = '2000-01-01T00:00:00.000Z'
+  svc.refreshModelsIfStale(0)
+  const v1 = svc.registryVersion()
+  assert.ok(v1 > v0, '定时同步触发版本自增（矩阵缓存失效）')
+  // 重置模型画像：版本自增
+  svc.resetModelProfiles()
+  const v2 = svc.registryVersion()
+  assert.ok(v2 > v1, '重置模型画像触发版本自增')
+  // 动态发现：版本自增（需 llm mock）
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? { listProviders: () => ['unsloth'], listModels: async () => [{ id: 'Qwen3.5-9B-GGUF', name: 'Qwen3.5 9B GGUF' }] } : undefined) })
+  await svc.discoverModels()
+  const v3 = svc.registryVersion()
+  assert.ok(v3 > v2, '动态发现触发版本自增')
+})

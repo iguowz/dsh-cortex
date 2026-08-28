@@ -117,6 +117,26 @@ models:
       rewrite: 0.7
       general: 0.65
 
+  # ── 调试子模型（用户指定）：unsloth Qwen3.5-9B-GGUF（本地服务，低成本 9B 文本执行器）──
+  - id: Qwen3.5-9B-GGUF
+    provider: unsloth
+    tier: L1
+    status: active
+    capabilities: [classification, structured_extraction, rewrite, summarization, evaluation, general]
+    price: { inputPer1k: 0.000002, outputPer1k: 0.000006, cachedPer1k: 0.0000004 }
+    latencyP95Ms: 30000
+    successRate: 0.95
+    failureRate: 0.05
+    defaultQuality: 0.65
+    maxOutputTokens: 2048
+    profiles:
+      classification: 0.77
+      structured_extraction: 0.71
+      summarization: 0.67
+      rewrite: 0.69
+      evaluation: 0.64
+      general: 0.65
+
   - id: lmstudio-community/Qwen3.8-27B-GGUF
     provider: unsloth
     tier: L2

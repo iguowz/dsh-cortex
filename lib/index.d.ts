@@ -46,6 +46,8 @@ export interface CortexConfig {
   maxReplan?: number
   maxRetryPerNode?: number
   maxUpgrade?: number
+  /** 软缺陷纠偏上限（#2）：子代理有能力但结果不足时最多委派次数（缺省 3）；硬失败仍走类型恢复 */
+  maxSoftDelegations?: number
   /** 第 121 轮：DEFAULT_CONFIG 剩余配置面补全（审计——原 d.ts 仅覆盖 ~20 键） */
   /** 监督路由模式：costFirst | balanced | qualityFirst | strongest */
   strongestModel?: string
