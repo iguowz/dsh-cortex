@@ -1,6 +1,6 @@
 # Cortex — DeepSeek-Harness 多模型编排与评测插件
 
-[![npm version]](https://img.shields.io/npm/v/dsh-cortex) [![npm downloads]](https://img.shields.io/npm/dm/dsh-cortex) ![license](https://img.shields.io/npm/l/dsh-cortex)
+[![npm version](https://img.shields.io/npm/v/dsh-cortex)](https://www.npmjs.com/package/dsh-cortex) [![npm downloads](https://img.shields.io/npm/dm/dsh-cortex)](https://www.npmjs.com/package/dsh-cortex) [![license](https://img.shields.io/npm/l/dsh-cortex)](https://github.com/iguowz/dsh-cortex/blob/main/LICENSE)
 
 [English](./README.md) | **中文** | [npm 包](https://www.npmjs.com/package/dsh-cortex) | [GitHub](https://github.com/iguowz/dsh-cortex)
 
@@ -203,6 +203,15 @@ config/models.yaml 模型注册表（可覆盖）
 test/              node --test 测试
 tools/             验证/开发脚本
 ```
+
+## 问题反馈
+
+发现 Bug、描述不准确或想要的新功能？欢迎到 GitHub 提交 issue：
+
+- **问题跟踪**：https://github.com/iguowz/dsh-cortex/issues
+- 请附上：DSH 版本、Cortex 版本（`/cortex status` 可查看）、执行的操作，以及完整的报错/轨迹输出。
+
+问题、疑问与功能建议同样欢迎。
 
 ## 许可证
 

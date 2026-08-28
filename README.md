@@ -1,6 +1,6 @@
 # Cortex — Multi-Model Orchestration & Evaluation for DeepSeek-Harness
 
-[![npm version]](https://img.shields.io/npm/v/dsh-cortex) [![npm downloads]](https://img.shields.io/npm/dm/dsh-cortex) ![license](https://img.shields.io/npm/l/dsh-cortex)
+[![npm version](https://img.shields.io/npm/v/dsh-cortex)](https://www.npmjs.com/package/dsh-cortex) [![npm downloads](https://img.shields.io/npm/dm/dsh-cortex)](https://www.npmjs.com/package/dsh-cortex) [![license](https://img.shields.io/npm/l/dsh-cortex)](https://github.com/iguowz/dsh-cortex/blob/main/LICENSE)
 
 **English** | [中文](./README.zh-CN.md) | [npm package](https://www.npmjs.com/package/dsh-cortex) | [GitHub](https://github.com/iguowz/dsh-cortex)
 
@@ -205,6 +205,15 @@ config/models.yaml model registry (overridable)
 test/              node --test suites
 tools/             verification/dev scripts
 ```
+
+## Feedback & Issues
+
+Found a bug, a misleading description, or a feature you'd like to see? Open an issue on GitHub:
+
+- **Issue tracker**: https://github.com/iguowz/dsh-cortex/issues
+- Please include: DSH version, Cortex version (from `/cortex status`), the operation you ran, and the full error/trace output.
+
+Questions, suggestions and feature requests are welcome too.
 
 ## License
 
