@@ -48,6 +48,10 @@ export interface CortexConfig {
   maxUpgrade?: number
   /** 软缺陷纠偏上限（#2）：子代理有能力但结果不足时最多委派次数（缺省 3）；硬失败仍走类型恢复 */
   maxSoftDelegations?: number
+  /** 会话级上下文保持（DSH continuable，可选）：软缺陷纠偏循环用 continuable 子代理跨轮保留产出+纠偏（缺省 false；失败回退一次性） */
+  continuableCorrection?: boolean
+  /** continuable 子代理单轮输出等待超时（毫秒；缺省 120000） */
+  continuableTimeoutMs?: number
   /** 第 121 轮：DEFAULT_CONFIG 剩余配置面补全（审计——原 d.ts 仅覆盖 ~20 键） */
   /** 监督路由模式：costFirst | balanced | qualityFirst | strongest */
   strongestModel?: string

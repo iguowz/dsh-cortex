@@ -3312,3 +3312,33 @@ test('service: 注册表版本 registryVersion——同步/重置/发现都会�
   const v3 = svc.registryVersion()
   assert.ok(v3 > v2, '动态发现触发版本自增')
 })
+
+test('service: 软缺陷纠偏携带上一轮产出/自检（会话级上下文保持的同步等效）', () => {
+  const svc = makeService()
+  const node = { goal: 'g', resultValue: { result: '旧的错误输出' } }
+  const attempt = { reason: 'quality below target', selfCheck: { missing: ['x'], confidence: 0.5 } }
+  const p = svc.buildCorrectionPrompt(node, attempt, { goal: 'task' })
+  assert.ok(p.includes('旧的错误输出'), '携带上一轮实际产出（纠偏对照）')
+  assert.ok(p.includes('Previous self-confidence: 0.5'), '携带自检置信度')
+  assert.ok(p.includes('Missing items: x'), '携带缺项')
+  assert.ok(p.includes('correct the gaps'), '含纠偏指令')
+})
+
+test('service: continuableCorrection 默认关；mock 无续接能力时软纠偏回退一次性 applyRecovery', async () => {
+  const svc = makeService()
+  assert.equal(svc.config.continuableCorrection, false, '默认关闭（不影响现有行为）')
+  svc.config.continuableCorrection = true // 开启（mock 无 subagents → 应回退，不触发 continuable）
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'failed', failureType: 'QUALITY_FAILURE', taskType: 'general', type: 'executor', goal: '子1', capabilities: ['general'] })
+  svc.store.append('attempts', { id: 'att-c', taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', failureType: 'QUALITY_FAILURE' })
+  let ranContinuable = false
+  svc.runContinuableCorrection = async () => { ranContinuable = true; return { succeeded: true, model: 'm', status: 'complete', cost: 0, nodePatch: { status: 'complete', finalModel: 'm' } } }
+  let ranApply = false
+  svc.applyRecovery = async (decision, n, attempt, task, p) => { ranApply = true; return { succeeded: false, status: 'failed', cost: 0, nodePatch: { status: 'failed' } } }
+  svc.fixSuggestion = async () => ({ action: 'retry_prompt', detail: 'fix', agent: 'prov', source: 'test' })
+  await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(ranContinuable, false, 'mock 无 subagents（续接不可用）→ 不触发 runContinuableCorrection')
+  assert.equal(ranApply, true, '软纠偏回退一次性 applyRecovery（不丢执行）')
+})

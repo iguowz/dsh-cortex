@@ -36,7 +36,7 @@ The **supervisor** is the host primary model that drives the `cortex_*` tools (e
 
 `dsh plugin` is the supported way: it installs the package into the profile, and because this package declares `dsh.bundle.patch` (= `cordis.patch.yml`), it is **automatically appended to `dsh.profile.bundles`** — enabled on next boot with no manual profile edits.
 
-**From npm (published — v0.2.1):**
+**From npm (published):**
 
 ```bash
 # install the plugin package as a dependency
