@@ -3085,3 +3085,84 @@ test('service: 图片任务路由闭环——图像输入未声明能力时路�
   assert.equal(forced.decision.mode, 'forced', 'force_models 仍是确定通路')
   assert.equal(forced.decision.chosen, 'deepseek-v4-flash', '显式指定照常发请求（守卫/恢复兜底）')
 })
+
+test('service: 模型价格——设置/持久化/回放（用户覆盖 > 默认）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-price-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const id = 'deepseek-v4-flash'
+  const base = svc.model(id).price
+  const r = svc.setModelPrice(id, { inputPer1k: 0.01, outputPer1k: 0.02, cachedPer1k: 0.001 })
+  assert.equal(r.priceSource, 'user', '用户设置价应标记 source=user')
+  assert.equal(r.price.inputPer1k, 0.01)
+  assert.equal(svc.model(id).price.inputPer1k, 0.01, '生效价=用户设置价')
+  assert.equal(svc.model(id).priceSource, 'user')
+  // 跨重启回放（同一 stateDir 新建服务）——覆盖持久化在 stateDir/price_overrides.json
+  const svc2 = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  assert.equal(svc2.model(id).price.inputPer1k, 0.01, '重启后价格覆盖生效')
+  assert.equal(svc2.model(id).priceSource, 'user')
+  // 清除 → 恢复默认价
+  const clr = svc2.setModelPrice(id, null, true)
+  assert.equal(clr.priceSource, 'default', '清除后来源=default')
+  assert.equal(clr.price.inputPer1k, base.inputPer1k, '清除后恢复默认价')
+})
+
+test('service: 模型价格——优先级 provider > user > default', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-price-pre-'))
+  const mf = path.join(dir, 'models.yaml')
+  fs.writeFileSync(mf, [
+    'models:',
+    '  - id: prov-model',
+    '    provider: deepseek-official',
+    '    tier: L3',
+    '    status: active',
+    '    capabilities: [general]',
+    '    price: { inputPer1k: 0.001, outputPer1k: 0.002, cachedPer1k: 0.0001 }',
+    '    price_source: provider',
+    '    latencyP95Ms: 1000',
+    '    successRate: 0.9',
+    '    failureRate: 0.1',
+    '    defaultQuality: 0.8',
+    '    maxOutputTokens: 2048',
+    '    profiles: { general: 0.8 }',
+    ''
+  ].join('\n'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: mf })
+  // 无用户覆盖：provider 权威价生效
+  let m = svc.model('prov-model')
+  assert.equal(m.priceSource, 'provider', 'price_source:provider 的模型来源=provider')
+  assert.equal(m.price.inputPer1k, 0.001, 'provider 权威价生效')
+  // 设置用户价：provider 仍优先（provides 权威价 > 用户设置）
+  svc.setModelPrice('prov-model', { inputPer1k: 0.01, outputPer1k: 0.02 })
+  m = svc.model('prov-model')
+  assert.equal(m.priceSource, 'provider', 'provider 权威价 > 用户设置价')
+  assert.equal(m.price.inputPer1k, 0.001, 'provider 权威价不被用户覆盖')
+  // 无 price_source 的普通模型：用户覆盖 > 默认
+  svc.setModelPrice('deepseek-v4-flash', { inputPer1k: 0.05, outputPer1k: 0.06 })
+  m = svc.model('deepseek-v4-flash')
+  assert.equal(m.priceSource, 'user')
+  assert.equal(m.price.inputPer1k, 0.05)
+  // 清除普通模型的用户覆盖：恢复默认
+  svc.setModelPrice('deepseek-v4-flash', null, true)
+  m = svc.model('deepseek-v4-flash')
+  assert.equal(m.priceSource, 'default')
+})
+
+test('service: 模型价格——resetModelPrices / 非法价 / 未注册拒绝 / 评测重置不影响价格', () => {
+  const svc = makeService()
+  const id = 'deepseek-v4-flash'
+  svc.setModelPrice(id, { inputPer1k: 0.01, outputPer1k: 0.02 })
+  const rs = svc.resetModelPrices()
+  assert.equal(rs.priceOverridesCleared, true)
+  assert.equal(svc.model(id).priceSource, 'default', 'resetModelPrices 后恢复默认')
+  // 非法价拒绝
+  assert.throws(() => svc.setModelPrice(id, { inputPer1k: -1, outputPer1k: 0.02 }), /non-negative/, '负数拒绝')
+  assert.throws(() => svc.setModelPrice(id, { inputPer1k: 0.01 }), /outputPer1k is required/, '缺 output 拒绝')
+  assert.throws(() => svc.setModelPrice(id, { inputPer1k: NaN, outputPer1k: 0.02 }), /non-negative/, 'NaN 拒绝')
+  // 未注册模型拒绝
+  assert.throws(() => svc.setModelPrice('no-such-model', { inputPer1k: 0.01, outputPer1k: 0.02 }), /model not found/, '未注册模型拒绝')
+  // 评测回写重置（resetModelProfiles）不清价格覆盖——两者独立
+  svc.setModelPrice(id, { inputPer1k: 0.07, outputPer1k: 0.08 })
+  svc.resetModelProfiles()
+  assert.equal(svc.model(id).priceSource, 'user', 'resetModelProfiles 不清价格覆盖')
+  assert.equal(svc.model(id).price.inputPer1k, 0.07)
+})
