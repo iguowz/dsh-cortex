@@ -20,8 +20,10 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 | 递归任务树 | `cortex_decompose` | 安全边界：maxDepth 6 / maxTotalNodes 50 / maxChildrenPerNode 10 / **maxReplan 3**；DAG `depends_on`；聚合节点按节点 schema **+ Gate0** 汇总（仅 active 模型） |
 | 递归调用 | `cortex_execute recursive` | 就绪叶子自动调度 + 聚合汇总；**透传 evaluate:gate2 / multi_vote**——与手动批执行同标准 |
 | 动态路由 | `cortex_execute` | 候选过滤 → 效用评分（质量/成功率/风险 − 成本/延迟/失败率）→ **MQC** 升级门槛；costFirst / balanced / qualityFirst；多模型一致性投票 |
-| 四级质量门控 | Gate0 确定性 · Gate1 自检 · Gate2 评估器 · Gate3 `cortex_review` 批量验收 | 硬门槛：format_validity / safety / groundedness < 0.5 直接失败；验收决策携带节点质量/Gate1 自检快照 |
+| 四级质量门控 | Gate0 确定性 · Gate1 自检 · Gate2 评估器 · Gate3 `cortex_review` 批量验收 · **Gate3.5 红队复核** | 硬门槛：format_validity / safety / groundedness < 0.5 直接失败；验收决策携带节点质量/Gate1 自检快照；红队对将被接受的高影响节点（S/M、risk≥0.5 或质量≥0.9）对抗性质证——命中实质缺陷 → 降级 retry |
 | 恢复引擎 | `cortex_recover` | 失败标准化分类 → 重试 / 切换 / 修正重试 / 拆分 / 升级 / 人工 + 失败模式学习 |
+| 软缺陷纠偏 | `cortex_execute` / `cortex_recover` | 软上限 `max_delegations`（缺省 3）：有能力但结果不足时**就地纠偏**（同模型 → 换更优模型 → 升级给主模型）；可选 **continuable 子会话**（`config.continuableCorrection`）跨轮保留上下文；硬失败仍走类型恢复 |
+| 模型单价覆盖 | `cortex_models` / UI / CLI | 设置/清除模型生效价（`price`/`clear_price`，或 `/cortex models set-price|clear-price`）——**三级优先级：模型/提供方权威价 > 用户设置 > 默认价**；持久化，路由按生效价计价 |
 | 预算控制 | 引擎内置 | 四池 10/70/10/10；STOP-1..4（**STOP-2 来自真实观测 MQC：ΔQ/ΔC，不再硬编码**）；达 90% 锁定高成本（**已上线**：路由候选过滤 L2/L3 + 执行池支出兜底）；降级模式；**A/聚合节点成本按调用语义入池**（start→plan、review→quality、recover→emergency） |
 | 模型评测 | `cortex_evaluate` | 逐例 7 维评分；**模型 × 任务类型 × 能力 × 7 维画像**（`dims_profile`，EMA 持久化、跨重启恢复；生产路径 Gate2/评审 dims 同样回写）；**动态能力自适应注册**（画像达阈值 → 进能力目录并参与路由候选并集）；结构化 `expected` 走 Rule First 确定性 correctness；页面**一键评测**（真实后台执行、含各维度结果表）；**性价比 Q×SR/Cost + Pareto 前沿** |
 | 模型注册表 | `cortex_models`（`config/models.yaml`） | 静态 YAML + DSH `ctx.llm` 动态发现 + 启停管理；路由评分明细（选型预览） |
@@ -74,12 +76,12 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 | `cortex_start` | 创建任务（画像 → 指纹 → 策略匹配 → 预算池） | `goal`、`profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`、`input` |
 | `cortex_strategy_match` | 策略中心查询（相似度三档复用判定） | `profile` |
 | `cortex_decompose` | 拆解父节点（安全边界 / DAG / 重规划） | `task_id`、`parent_id?`、`replace?`、`children[{goal, task_type, capability, output_schema, quality_target?, tool_allow?, depends_on?, type?}]` |
-| `cortex_execute` | 路由执行（Gate0/1[/2]、缓存、记账） | `task_id`、`node_id?`/`node_ids?`、`recursive?`、`mode?`（costFirst|balanced|qualityFirst）、`multi_vote?`、`max_parallel?`、`force_models?`、`evaluate?`（none|gate2） |
-| `cortex_review` | Gate3 批量验收（决策附节点质量/自检快照） | `task_id`、`decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]` |
+| `cortex_execute` | 路由执行（Gate0/1[/2]、缓存、记账） | `task_id`、`node_id?`/`node_ids?`、`recursive?`、`mode?`（costFirst|balanced|qualityFirst）、`multi_vote?`、`max_parallel?`、`force_models?`、`evaluate?`（none|gate2）、`max_delegations?` |
+| `cortex_review` | Gate3 批量验收（决策附节点质量/自检快照；**Gate3.5 红队复核**） | `task_id`、`decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]`、`auto?`、`red_team?` |
 | `cortex_recover` | 恢复决策树（retry/switch/upgrade 引擎内重执行） | `task_id`、`node_id?` |
 | `cortex_policy` | 成功任务沉淀策略 | `task_id`、`note?` |
 | `cortex_report` | KPI 报表（任务/全局） | `task_id?` |
-| `cortex_models` | 模型注册表/画像/路由评分/漂移监测 | `task_type?`、`capability?`、`reset?` |
+| `cortex_models` | 模型注册表/画像/路由评分/漂移/单价覆盖 | `task_type?`、`capability?`、`model?`、`enabled?`、`refresh?`、`reset?`、`price?`、`clear_price?` |
 | `cortex_evaluate` | 模型评测（7 维×能力画像、性价比/Pareto） | `cases?`、`use_saved?`、`models?`、`task_type?`、`quality_target?` |
 | `cortex_eval_cases` | 评测用例库（页面/对话共享） | `action?`（list|add|remove）、`input`、`goal`、`capability`、`expected`、`output_schema`、`id` |
 | `cortex_capabilities` | 能力目录（只增不改不删） | `action?`（list|add）、`name`、`description?` |
@@ -93,7 +95,7 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 | `/cortex task <id>` | 任务树（画像/策略/预算/节点树） |
 | `/cortex trace <id>` | 执行轨迹（attempt + decision） |
 | `/cortex kpi [id]` | KPI 报表（全局或单任务） |
-| `/cortex models [enable\|disable <id>\|refresh\|reset]` | 注册表列表；`reset` 清评测回写恢复静态基准；enable/disable 启停；refresh 刷新动态发现 |
+| `/cortex models [enable\|disable <id>\|refresh\|reset\|set-price <id> <in> <out> [cached]\|clear-price <id>]` | 注册表列表；`reset` 清评测回写恢复静态基准；enable/disable 启停；refresh 刷新动态发现；`set-price`/`clear-price` 设置/清除模型生效价（持久化，三级优先级） |
 | `/cortex policies [disable|enable <id>]` | 策略库 + 受控启停（回滚：重新 enable） |
 | `/cortex model-pref [set <id> [偏好内容]\|clear\|show]` | 模型偏好（含**偏好内容**=该模型适用哪些任务）：内容覆盖（≥50%）+ active + 质量<0.9 → **实际采用执行**（用户偏好优先，能力标签仅建议项 `prefCapabilityMismatch` 审计；执行失败由恢复引擎自动升级兜底）；内容未覆盖才回退（prefSkip 审计）；跨重启保留；页面★同效（必填偏好内容） |
 | `/cortex l0` | L0 确定性工具库（list/show/remove/generate/run） |
@@ -178,6 +180,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 - **执行模型（子模型）**：从子智能体/单轮会话的 `assistant/message.usage` 精确采集 TokenUsage（billed = input + cacheRead + cacheWrite），按注册表单价真实计价。
 - **监督者（主模型）**：经 DSH `sessionProjections`/`tokenMeter` 取真实会话用量（`tokenUsage` 投影返回 `{totals:{uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}}`；Cortex 归一化嵌套与旧扁平两种形态，**能采到 `outputTokens` 精确计入 A 成本**——无投影时才估算），`cortex_report` 另给"vs 主模型直接执行"基线节省率。
 - 页面触发的评测无监督者上下文（chat 路径执行），**不计为监督者调用**（不污染 KPI）。
+- **模型生效价覆盖**（`cortex_models.price`/`clear_price`、UI 或 `/cortex models set-price|clear-price`）：用户设置的单价覆盖默认价，而模型/提供方权威价优先于两者；持久化（跨重启保留）并按生效价参与路由成本评分。
 
 ## 开发与测试
 
@@ -186,6 +189,8 @@ npm test                                   # node --test（引擎/服务/UI/看�
 node tools/verify-post-restart.mjs         # 重启后自检（7 项：含 JSONL 完整性/策略引用/学习链实体）
 node tools/smoke-ui.mjs                    # 页面脚本语法 + SSE + 模型启停
 ```
+
+**版本与发布**：版本取自 `package.json`；升版本（如 `npm version patch`）并推送到 `main`，在测试通过后会自动创建带版本信息的注解标签 `v<version>`、基于 git log 生成 GitHub Release，并发布到 npm；标签推送不再二次触发 CI（无重复执行）。
 
 ## 目录结构
 

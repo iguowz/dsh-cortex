@@ -22,8 +22,10 @@ The **supervisor** is the host primary model that drives the `cortex_*` tools (e
 | Caching | engine built-in | **L1 exact + L2 semantic (near-duplicate text similarity, conservative 0.88 threshold, skip-able) + L3 cross-task component reuse** |
 | Drift & value | engine built-in | Model **drift monitoring** vs static baseline (auto routing penalty, surfaced in registry/matrix) + **value score & Pareto frontier** per evaluation run |
 | Dynamic routing | `cortex_execute` | Candidate filter → utility scoring (quality/success/risk − cost/latency/failure) → **MQC** upgrade gate; costFirst / balanced / qualityFirst; multi-model vote |
-| Quality gates | Gate0 deterministic · Gate1 self-check · Gate2 evaluator · Gate3 `cortex_review` | Hard fails: format_validity / safety / groundedness < 0.5; review decisions carry node quality/Gate1 context snapshots |
+| Quality gates | Gate0 deterministic · Gate1 self-check · Gate2 evaluator · Gate3 `cortex_review` · **Gate3.5 red-team** | Hard fails: format_validity / safety / groundedness < 0.5; review decisions carry node quality/Gate1 context snapshots; **red-team** adversarially challenges high-impact acceptances (S/M, risk≥0.5 or quality≥0.9) — material defect → downgrade to retry |
 | Recovery engine | `cortex_recover` | Failure taxonomy → retry / switch / prompt-fix / decompose / upgrade / human + failure-pattern learning |
+| Soft-defect correction | `cortex_execute` / `cortex_recover` | Soft cap `max_delegations` (default 3): a capable-but-insufficient result is corrected in place (same model → better model → escalate to supervisor); optional **continuable sub-session** (`config.continuableCorrection`) keeps context across rounds; hard failures still use type-based recovery |
+| Price override | `cortex_models` / UI / CLI | Set/clear a model's effective price (`price`/`clear_price`, or `/cortex models set-price|clear-price`) — **3-tier priority: model/provider authoritative > user-set > default**; persisted; routing prices with the effective value |
 | Budget control | engine built-in | 4 pools (10/70/10/10), STOP-1..4 (**STOP-2 from observed MQC — real ΔQ/ΔC, not hard-coded**), 90% high-cost lock, degraded mode |
 | Model evaluation | `cortex_evaluate` | 7-dim scoring per case; **per-model × task-type × capability × 7-dim profile** (`dims_profile`, EMA, persisted across restarts; also fed by production Gate2/`cortex_review` dims); **dynamic capabilities** (profile-thresholded caps auto-register into the catalog and union with static capabilities at routing); Rule-First deterministic correctness for structured `expected`; UI **one-click run**; **value score (Q×SR/Cost) + Pareto frontier**; **drift monitoring** (vs static baseline → automatic routing penalty) |
 | Model registry | `cortex_models` (`config/models.yaml`) | Static YAML + DSH `ctx.llm` dynamic discovery + enable/disable management; routing scores (ranking preview) |
@@ -75,12 +77,12 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 | `cortex_start` | Create a task (profile → fingerprint → strategy match → budget pool) | `goal`, `profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`, `input` |
 | `cortex_strategy_match` | Policy-center lookup (3-tier reuse verdict) | `profile` |
 | `cortex_decompose` | Split a parent node (safety limits / DAG / replace; **large-text split**: `children[].split {count?, by?}` auto-splits into N parallel shard executors + 1 aggregator) | `task_id`, `parent_id?`, `replace?`, `children[{goal, task_type, capability, output_schema, quality_target?, tool_allow?, depends_on?, type?, split?}]` |
-| `cortex_execute` | Route & execute (Gate0/1[/2], cache, accounting) | `task_id`, `node_id?`/`node_ids?`, `recursive?`, `mode?` (costFirst|balanced|qualityFirst), `multi_vote?`, `max_parallel?`, `force_models?`, `evaluate?` (none|gate2) |
-| `cortex_review` | Gate3 batch acceptance (decisions carry quality/self-check snapshots) | `task_id`, `decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]` |
+| `cortex_execute` | Route & execute (Gate0/1[/2], cache, accounting) | `task_id`, `node_id?`/`node_ids?`, `recursive?`, `mode?` (costFirst|balanced|qualityFirst), `multi_vote?`, `max_parallel?`, `force_models?`, `evaluate?` (none|gate2), `max_delegations?` |
+| `cortex_review` | Gate3 batch acceptance (decisions carry quality/self-check snapshots; **Gate3.5 red-team**) | `task_id`, `decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]`, `auto?`, `red_team?` |
 | `cortex_recover` | Recovery decision tree (retry/switch/upgrade re-run in-engine) | `task_id`, `node_id?` |
 | `cortex_policy` | Settle a policy from a successful task | `task_id`, `note?` |
 | `cortex_report` | KPI report (per task or global) | `task_id?` |
-| `cortex_models` | Model registry / profiles / routing scores / drift | `task_type?`, `capability?`, `reset?` |
+| `cortex_models` | Model registry / profiles / routing scores / drift / **price override** | `task_type?`, `capability?`, `model?`, `enabled?`, `refresh?`, `reset?`, `price?`, `clear_price?` |
 | `cortex_evaluate` | Model evaluation (7-dim × capability profiles, value/Pareto) | `cases?`, `use_saved?`, `models?`, `task_type?`, `quality_target?` |
 | `cortex_eval_cases` | Eval-case library (page + conversation shared) | `action?` (list|add|remove), `input`, `goal`, `capability`, `expected`, `output_schema`, `id` |
 | `cortex_capabilities` | Capability catalog (append-only) | `action?` (list|add), `name`, `description?` |
@@ -94,7 +96,7 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 | `/cortex task <id>` | Task tree (profile/strategy/budget/nodes) |
 | `/cortex trace <id>` | Execution trail (attempts + decisions) |
 | `/cortex kpi [id]` | KPI report (global or per task) |
-| `/cortex models [enable\|disable <id>\|refresh\|reset]` | Registry listing; `reset` clears evaluation feedback; enable/disable toggles; refresh re-discovers dynamic models |
+| `/cortex models [enable\|disable <id>\|refresh\|reset\|set-price <id> <in> <out> [cached]\|clear-price <id>]` | Registry listing; `reset` clears evaluation feedback; enable/disable toggles; refresh re-discovers dynamic models; `set-price`/`clear-price` set/clear a model's effective price (persisted, 3-tier priority) |
 | `/cortex policies [disable|enable <id>]` | Policy library + controlled enable/disable (rollback = re-enable) |
 | `/cortex model-pref [set <id> [reason]\|clear\|show]` | Set/clear the **preferred executor model** with **preference content** (`reason` = which tasks it suits): routing adopts it when the task scene is *covered* by the content (>=50%) + active + quality <0.9 (user preference is authoritative — capability tags are advisory only, `prefCapabilityMismatch` audited; failed executions auto-upgrade via the recovery engine); persisted; same as page ★ |
 | `/cortex l0` | L0 deterministic tool library (list/show/remove/generate/run) |
@@ -180,6 +182,7 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 - **Budget pools cover every cost**: supervisor calls map to pools by kind (start/replan→plan, review/fix/evaluate→quality, recover/escalate→emergency), aggregate nodes→exec; the documented **90% high-cost lock is live** (usage ≥90% → new L2/L3 excluded in routing, plus an exec-spend guard).
 - **Peak pricing unified**: models.yaml peak windows (×2) apply to A and sub-models alike (`peakPricing` config, default on; Sundays/weekends off-peak).
 - UI-triggered evaluations run without a supervisor (chat path) and are **not** counted as supervisor calls.
+- **Effective price override** (`cortex_models.price`/`clear_price`, UI, or `/cortex models set-price|clear-price`): a user-set unit price overrides the default, while a model/provider authoritative price wins over both; persisted (survives restarts) and used for routing cost scoring.
 
 ## Development
 
@@ -188,6 +191,8 @@ npm test                 # node --test (engine/service/ui/watchdog unit + smoke)
 node tools/verify-post-restart.mjs   # post-restart self-check (7 checks, incl. JSONL integrity + policy refs)
 node tools/smoke-ui.mjs              # UI script syntax + SSE + model toggle
 ```
+
+**Versioning & releases**: the version is read from `package.json`; bumping it (e.g. `npm version patch`) and pushing to `main` — after tests pass — auto-creates an annotated tag `v<version>`, generates a GitHub Release from the git log, and publishes to npm. Pushing the tag is not re-CI'd (no duplicate runs).
 
 ## Repository Layout
 

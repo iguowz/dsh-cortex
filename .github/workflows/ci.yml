@@ -2,15 +2,16 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
-      - dev
-    tags:
-      - 'v*'
+    branches: [main, dev]
   pull_request:
-    branches:
-      - main
-      - dev
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -34,31 +35,106 @@ jobs:
       - name: Run tests
         run: npm test
 
-  # ── CD：打 v* 标签时发布到 npm（需仓库配置 secrets.NPM_TOKEN；无 token 则跳过不失败）──
-  publish:
-    name: Publish to npm
-    if: startsWith(github.ref, 'refs/tags/v')
+  # 版本发布：仅 main 分支推送、且测试通过后执行（不再监听 tag，避免标签触发重复 CI）。
+  # 流程：读版本 → 从 git log 生成 release notes → 打带版本信息的注解标签 v<version>
+  #      → 创建 GitHub Release（notes 来自 git log）→ 发布 npm。
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
-      - name: Checkout
+      - name: Checkout (full history for git-log notes)
         uses: actions/checkout@v5
-
-      - name: Set up Node.js 22.x
-        uses: actions/setup-node@v5
         with:
-          node-version: 22.x
-          registry-url: https://registry.npmjs.org/
+          fetch-depth: 0
 
-      - name: Install dependencies
-        run: npm install
+      - name: Resolve version from package.json
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
-      - name: Publish
+      - name: Generate release notes from git log
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="v$VERSION"
+          # 上一个版本 tag（排除当前版本）；无则用全部提交
+          PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -v "^$TAG$" | head -n 1 || true)
+          if [ -z "$PREV_TAG" ]; then
+            RANGE=""
+            FROM="the beginning"
+          else
+            RANGE="$PREV_TAG..HEAD"
+            FROM="$PREV_TAG"
+          fi
+          # 收集提交主题，按 conventional commit 类型分组
+          git log --pretty=format:'%s' $RANGE 2>/dev/null > /tmp/c.txt
+          title() {
+            case "$1" in
+              feat) echo "Features";; fix) echo "Fixes";; docs) echo "Documentation";;
+              chore) echo "Chores";; refactor) echo "Refactors";; perf) echo "Performance";;
+              test) echo "Tests";; build) echo "Build";; ci) echo "CI";; style) echo "Style";;
+              revert) echo "Reverts";; *) echo "Other";;
+            esac
+          }
+          for k in feat fix docs chore refactor perf test build ci style revert other; do : > "/tmp/grp_$k.txt"; done
+          while IFS= read -r s; do
+            [ -z "$s" ] && continue
+            t="other"
+            if [[ "$s" =~ ^(feat|fix|docs|chore|refactor|perf|test|build|ci|style|revert)(\(.*\))?: ]]; then
+              t="${BASH_REMATCH[1]}"
+            fi
+            printf '%s\n' "$s" >> "/tmp/grp_$t.txt"
+          done < /tmp/c.txt
+          {
+            echo "## dsh-cortex v$VERSION"
+            echo
+            echo "Commits since $FROM:"
+            echo
+            for t in feat fix docs chore refactor perf test build ci style revert other; do
+              if [ -s "/tmp/grp_$t.txt" ]; then
+                echo "### $(title "$t")"
+                echo
+                sed -E -e 's/^[a-z]+(\([^)]*\))?:[[:space:]]*//' -e 's/^/- /' "/tmp/grp_$t.txt"
+                echo
+              fi
+            done
+          } > notes.md
+          cat notes.md
+
+      - name: Create annotated tag with version info
+        id: tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="v$VERSION"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists — skipping tag/release/publish"
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "dsh-cortex v$VERSION"
+            git push origin "$TAG"
+            echo "Created annotated tag $TAG (version $VERSION)"
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release (git-log notes)
+        if: steps.tag.outputs.created == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: dsh-cortex v${{ steps.version.outputs.version }}
+          body_path: notes.md
+
+      - name: Publish to npm
+        if: steps.tag.outputs.created == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN not set — skipping publish (configure secrets.NPM_TOKEN to enable)"; exit 0
           fi
           npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
