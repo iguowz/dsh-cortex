@@ -3342,3 +3342,84 @@ test('service: continuableCorrection 默认关；mock 无续接能力时软纠�
   assert.equal(ranContinuable, false, 'mock 无 subagents（续接不可用）→ 不触发 runContinuableCorrection')
   assert.equal(ranApply, true, '软纠偏回退一次性 applyRecovery（不丢执行）')
 })
+
+test('service: 红队高影响判定——S/M 敏感档命中；任务显式高风险/高质量命中；引擎/低敏感默认任务不命中', async () => {
+  const { highImpactNode } = await import('../lib/service.js')
+  // 敏感档：S（仲裁/终审）+ M（统计/视觉/规划/评测）→ 高影响（错判代价高）
+  assert.equal(highImpactNode({ taskType: 'conflict_arbitration' }, {}), true, 'S 档 → 高影响')
+  assert.equal(highImpactNode({ goal: '终审结论并纠偏' }, {}), true, 'S 档（目标词）→ 高影响')
+  assert.equal(highImpactNode({ taskType: 'image_analysis' }, {}), true, 'M 档（视觉）→ 高影响')
+  assert.equal(highImpactNode({ taskType: 'classification' }, {}), false, 'L 档且默认任务 → 非高影响')
+  // 引擎确定性节点（E）不红队（结果确定，无复核意义）
+  assert.equal(highImpactNode({ type: 'compute', taskType: 'x' }, { profile: { risk: 0.95 } }), false, '引擎计算（E）→ 非高影响')
+  // 任务显式高价值：默认 risk=0.5/quality=0.9 不触发（避免默认即高影响→红队恒开）；显式 0.8/0.95 触发
+  assert.equal(highImpactNode({ taskType: 'classification' }, { profile: { risk: 0.5, quality_requirement: 0.9 } }), false, '默认风险/质量 → 非高影响（防恒开）')
+  assert.equal(highImpactNode({ taskType: 'classification' }, { profile: { risk: 0.85 } }), true, '任务显式高风险（≥0.8）→ 高影响')
+  assert.equal(highImpactNode({ taskType: 'classification' }, { profile: { risk: 0.1, quality_requirement: 0.97 } }), true, '任务显式高质量目标（≥0.95）→ 高影响')
+})
+
+test('service: 红队复核——挑战命中高影响节点降级 retry 交软纠偏循环；非高影响/关闭开关透传', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-redteam-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', budget_limit: 0.05 } }, parent)
+  // 高影响节点（conflict_arbitration → S）+ 低影响节点（classification → L；默认任务 risk0.5/qual0.9 不触发）
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'complete', taskType: 'conflict_arbitration', type: 'executor', goal: '仲裁', capabilities: ['conflict_arbitration'], resultValue: { r: 1 }, quality: 0.9 })
+  svc.store.update('nodes', { id: 'T0.2', taskId: started.taskId, status: 'complete', taskType: 'classification', type: 'executor', goal: 'classify', capabilities: ['general'], resultValue: { r: 2 }, quality: 0.9 })
+  const challengedNodes = []
+  svc.redTeamChallenge = async (node, task, p) => {
+    challengedNodes.push(node.id)
+    if (node.id === 'T0.1') return { challenged: true, count: 2, substantial: 2, missing: ['缺关键条款'], confidence: 0.7, model: 'm1' }
+    return { challenged: false, count: 0, model: 'm1' }
+  }
+  const decisions = [
+    { node_id: 'T0.1', status: 'complete', next_action: 'accept', confidence: 0.9 },
+    { node_id: 'T0.2', status: 'complete', next_action: 'accept', confidence: 0.9 }
+  ]
+  const out = await svc.applyRedTeam(started.taskId, decisions, parent)
+  const d1 = out.find((d) => d.node_id === 'T0.1')
+  assert.equal(d1.status, 'incomplete', '红队命中 → 降级 incomplete')
+  assert.equal(d1.next_action, 'retry', '降级 retry（交软纠偏循环）')
+  assert.equal(d1.reason_code, 'red-team-challenge', 'reason_code 留痕')
+  assert.deepEqual(d1.missing_items, ['缺关键条款'], '携带缺项（纠偏依据）')
+  assert.equal(d1.source, 'red-team', 'source 标注红队')
+  assert.deepEqual(challengedNodes, ['T0.1'], '仅高影响节点触发红队（低影响不花钱）')
+  const d2 = out.find((d) => d.node_id === 'T0.2')
+  assert.equal(d2.status, 'complete', '低影响节点保持 accept')
+  assert.equal(d2.redTeam, undefined, '低影响透传（未触发则无 redTeam 标记）')
+  // 关闭红队开关 → 全部透传（red_team:false）
+  const out2 = await svc.applyRedTeam(started.taskId, decisions, parent, { redTeam: false })
+  assert.equal(out2.every((d) => d.status === 'complete'), true, 'red_team:false → 不降级')
+})
+
+test('service: redTeamChallenge——无 /llm 或达次数上限时跳过（不发起对抗质证，省时省钱）', async () => {
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const svc = makeService() // makeContext 无 llm
+  const r1 = await svc.redTeamChallenge({ id: 'n1', taskType: 'conflict_arbitration', resultValue: { r: 1 } }, { goal: 'g' }, parent)
+  assert.equal(r1.skipped, true, '无 llm → 跳过')
+  assert.equal(r1.reason, 'no-model', '跳过原因 no-model')
+  // 达次数上限
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-rt-cap-'))
+  const svc2 = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const r2 = await svc2.redTeamChallenge({ id: 'n1', taskType: 'conflict_arbitration', resultValue: { r: 1 }, redTeamCount: 5 }, { goal: 'g' }, parent)
+  assert.equal(r2.skipped, true, '达上限 → 跳过')
+  assert.ok(String(r2.reason).startsWith('cap-'), '上限原因 cap-*' + r2.reason)
+})
+
+test('service: 源可靠性/校准置信——实测成功率优先；低可靠+高自报置信被校准拉低（不以高自报放行）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-calib-'))
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const modelId = 'deepseek-v4-flash'
+  const entry = svc._profileEntryOf(modelId)
+  // 实测低成功率：general 类型 5 次尝试仅 1 次通过（byTaskType）；整体 10 次 2 次通过
+  entry.exec = { attempts: 10, complete: 2, byTaskType: { general: { attempts: 5, complete: 1 } } }
+  // 校准分桶：self-conf 0.95 对应的 bucket(=10) 实测大多数失败
+  entry.calibration = { general: { general: { buckets: { 10: { n: 5, ok: 1 }, 9: { n: 5, ok: 1 } } } } }
+  const reliab = svc.sourceReliability(modelId, 'general')
+  assert.equal(reliab, 0.2, '源可靠性=byTaskType 实测成功率（5 次中 1 次）')
+  const selfConf = 0.95
+  const calibrated = svc.calibratedConfidence(modelId, 'general', ['general'], selfConf)
+  assert.ok(calibrated < selfConf, '低可靠+高自报 → 校准拉低（' + calibrated + ' < ' + selfConf + '）')
+  assert.ok(calibrated > reliab, '贝叶斯收缩向自报收敛（不垮到实测）+，' + calibrated + ' > ' + reliab)
+})
+

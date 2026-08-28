@@ -52,6 +52,14 @@ export interface CortexConfig {
   continuableCorrection?: boolean
   /** continuable 子代理单轮输出等待超时（毫秒；缺省 120000） */
   continuableTimeoutMs?: number
+  /** 红队复核（Gate 3.5）全局开关（缺省 true）：对将被接受的高影响节点做对抗性质证，命中降级 retry 交软纠偏循环 */
+  redTeamVerify?: boolean
+  /** 红队模型（缺省取 strongestOf；推荐配置为与评审不同的独立模型以获得真正对抗独立性） */
+  redTeamModel?: string
+  /** 单节点红队复核次数上限（缺省 2——防无限放价/失控；超限透传评审决策） */
+  redTeamMaxPerNode?: number
+  /** 判定“实质挑战”的最少中高严重度缺陷数（缺省 2） */
+  redTeamMinChallenges?: number
   /** 第 121 轮：DEFAULT_CONFIG 剩余配置面补全（审计——原 d.ts 仅覆盖 ~20 键） */
   /** 监督路由模式：costFirst | balanced | qualityFirst | strongest */
   strongestModel?: string
