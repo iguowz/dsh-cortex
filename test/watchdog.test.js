@@ -3,7 +3,7 @@
  * 纯 Node（Mock Context + llm stub），不发起真实模型调用；runChatCompletion 走全真路径
  * （仅依赖 ctx.get('llm').stream——stub 提供假 chunk 流）。
  */
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -17,6 +17,26 @@ import {
 import { JsonlStore } from '../lib/engine/store.js'
 import { CortexService } from '../lib/service.js'
 import { createUiServer, renderWatchdogPage } from '../lib/ui-server.js'
+
+// 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
+// 否则每次运行都会在系统临时目录累积上百个 cortex-* 目录（实测累积数万个，纯垃圾）。
+const TMP_DIRS = []
+function mkTmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  TMP_DIRS.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* 清理失败不影响测试结论 */ }
+  }
+})
+process.on('exit', () => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }) } catch { /* 退出兜底：失败即放弃 */ }
+  }
+})
+
 
 /** 本地时间构造（getDay/getHours 均为本地时区，与语义一致；h 缺省 0——必须显式缺省防 NaN Date）。 */
 function at(y, mo, d, h = 0, mi = 0) { return new Date(y, mo - 1, d, h, mi) }
@@ -84,7 +104,7 @@ function llmJsonStub(output, usage = { inputTokens: 10, outputTokens: 20, cacheR
 
 /** 构造看门狗 + 真实 JsonlStore + mock ctx。 */
 function makeWatchdog(extra = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd-'))
+  const dir = mkTmpDir('cortex-wd-')
   const store = new JsonlStore(dir)
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', extra.registry ?? registryStub())
@@ -227,7 +247,7 @@ test('watchdog: tick 注入与幂等/暂停/一次性终态', async () => {
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd2-'))
+  const dir = mkTmpDir('cortex-wd2-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addTask({ target: { workspaceId: 'ws-1' }, name: '巡检', schedule: { afterSeconds: 1, text: '巡检任务' } })
@@ -257,7 +277,7 @@ test('watchdog: 工作区间门——窗口外静默延后，窗口内执行', a
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd3-'))
+  const dir = mkTmpDir('cortex-wd3-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   watchdog.setWindow('ws-1', null, '09:00', '18:00', null)
@@ -281,7 +301,7 @@ test('watchdog: 工作区间门——窗口外静默延后，窗口内执行', a
 test('watchdog: endAt 定时中止——expired 状态 + 审计 run 行', async () => {
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd4-'))
+  const dir = mkTmpDir('cortex-wd4-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addTask({ target: { workspaceId: 'ws-1' }, schedule: { everySeconds: 300, endAt: at(2026, 8, 23, 18).toISOString(), text: 'x' } })
@@ -299,7 +319,7 @@ test('watchdog: resume 失败回退——skip 留痕 + 节流', async () => {
     get: () => undefined,
     resume: async () => { resumeCalls += 1; throw new Error('subagent-owned') }
   })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd5-'))
+  const dir = mkTmpDir('cortex-wd5-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addTask({ target: { workspaceId: 'ws-1' }, schedule: { afterSeconds: 1, text: 'x' } })
@@ -322,7 +342,7 @@ test('watchdog: 目标循环——评估 met 达成 → done + complete；record
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
   ctx._set('llm', llmJsonStub({ met: true, score: 0.9, summary: 'ok', issues: [], remediation: 'done' }))
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd6-'))
+  const dir = mkTmpDir('cortex-wd6-')
   const svc = {
     store: new JsonlStore(dir), models: [],
     activeModel: () => null,
@@ -353,7 +373,7 @@ test('watchdog: 目标循环——maxRounds 耗尽 → exhausted + 提示回注'
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
   ctx._set('llm', llmJsonStub({ met: false, score: 0.4, summary: '仍缺', issues: [{ goal: 'g', issue: 'i', suggestion: 's' }], remediation: '继续补测试' }))
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd7-'))
+  const dir = mkTmpDir('cortex-wd7-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['修复'], maxRounds: 2 } })
@@ -407,7 +427,7 @@ test('watchdog: 工作区间单键 last-write-wins + clear', () => {
 // ─────────────────────────── UI 面 ───────────────────────────
 
 test('watchdog: ui——rules/页面/非法 action 400/窗口设置', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd8-'))
+  const dir = mkTmpDir('cortex-wd8-')
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('sessions', { list: () => [{ id: 's-1', meta: { title: '会话一' } }] })
@@ -497,7 +517,7 @@ function countingLlm() {
 
 test('watchdog #126: 默认 tickMs 30000 + startTick NaN 禁用（不挂 NaN 定时器）', () => {
   // 不传 tickMs 的干净构造（makeWatchdog 默认 tickMs:0——测试豁免，此处模拟生产路径）
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd19-'))
+  const dir = mkTmpDir('cortex-wd19-')
   const ctx = makeCtx()
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const w = new WatchdogService(ctx, {}, svc)
@@ -507,7 +527,7 @@ test('watchdog #126: 默认 tickMs 30000 + startTick NaN 禁用（不挂 NaN 定
   assert.equal(w._timer, null, 'NaN 不挂定时器')
   w.stop() // 幂等无害
   // 配置层 NaN（上游合并失误的兜底）：startTick() 无参也应禁用
-  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd19b-'))
+  const dir2 = mkTmpDir('cortex-wd19b-')
   const ctx2 = makeCtx()
   const svc2 = { store: new JsonlStore(dir2), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx: ctx2 }
   const w2 = new WatchdogService(ctx2, { tickMs: Number.NaN }, svc2)
@@ -521,7 +541,7 @@ test('watchdog #126: goal mode every——防停摆复注全流程', async () =>
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd9-'))
+  const dir = mkTmpDir('cortex-wd9-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['推进'], mode: 'every', intervalSeconds: 300, maxRounds: 3 } })
@@ -544,7 +564,7 @@ test('watchdog #126: 会话下线+宽限——持久化只读视图驱动评估�
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('llm', llm.stub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd10-'))
+  const dir = mkTmpDir('cortex-wd10-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0, evalGraceMs: 5 * 60 * 1000 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['离线评估'] } })
@@ -568,7 +588,7 @@ test('watchdog #126: 连续 2 次评估失败→本轮跳过（不再每 tick �
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('llm', llm.stub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd11-'))
+  const dir = mkTmpDir('cortex-wd11-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['失败重试'] } })
@@ -597,7 +617,7 @@ test('watchdog #126: notify=false 达成时不注入摘要', async () => {
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
   ctx._set('llm', llmJsonStub({ met: true, score: 0.95, summary: 'ok', issues: [], remediation: '' }))
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd12-'))
+  const dir = mkTmpDir('cortex-wd12-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['不通知'], notify: false } })
@@ -613,7 +633,7 @@ test('watchdog #126: notify=false 达成时不注入摘要', async () => {
   ctx2._set('workspaceRegistry', registryStub())
   ctx2._set('agents', { get: () => agent2 })
   ctx2._set('llm', llmJsonStub({ met: true, score: 0.95, summary: 'ok', issues: [], remediation: '' }))
-  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd13-'))
+  const dir2 = mkTmpDir('cortex-wd13-')
   const svc2 = { store: new JsonlStore(dir2), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx: ctx2 }
   const w2 = new WatchdogService(ctx2, { tickMs: 0 }, svc2)
   w2.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['通知'] } })
@@ -628,7 +648,7 @@ test('watchdog #126: runNow 对 done 报错 + count 满→done', async () => {
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd14-'))
+  const dir = mkTmpDir('cortex-wd14-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const once = watchdog.addTask({ target: { workspaceId: 'ws-1' }, schedule: { afterSeconds: 1, text: 'x' } })
@@ -655,7 +675,7 @@ test('watchdog #126: ctx.goals 联动——create+disarm/complete/block（尽力
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
   ctx._set('goals', goals)
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd15-'))
+  const dir = mkTmpDir('cortex-wd15-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   ctx._set('llm', llmJsonStub({ met: true, score: 0.9, summary: 'ok', issues: [], remediation: '' }))
@@ -685,7 +705,7 @@ test('watchdog #126: CLI handler 级——session 直指目标/--no-notify/list/
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd16-'))
+  const dir = mkTmpDir('cortex-wd16-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const handlers = createWatchdogHandlers(watchdog, ctx, null)
@@ -710,7 +730,7 @@ test('watchdog #126: CLI handler 级——session 直指目标/--no-notify/list/
 test('watchdog #129: 工作区间全局化——单键覆盖、任意参数同值、clear', () => {
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd21-'))
+  const dir = mkTmpDir('cortex-wd21-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   // 老签名（带工作区参数）设置——全局单键覆盖
@@ -731,7 +751,7 @@ test('watchdog #129: 工作区间全局化——单键覆盖、任意参数同�
 test('watchdog #126: windowFor 实体兜底——id 配规则/path 配窗口互查命中', () => {
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd17-'))
+  const dir = mkTmpDir('cortex-wd17-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   // 窗口以 path 配置
@@ -746,7 +766,7 @@ test('watchdog #126: windowFor 实体兜底——id 配规则/path 配窗口互�
 })
 
 test('watchdog #126: UI——window-clear/ws-add action 与目标精确指向', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd18-'))
+  const dir = mkTmpDir('cortex-wd18-')
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
   ctx._set('sessions', { list: () => [{ id: 's-1', meta: { title: '会话一' } }] })
@@ -798,7 +818,7 @@ test('watchdog #128: 任务列表——顺序注入→完成自动下一条→�
   // llm 计数（任务列表不应触发任何评估调用）
   const orig = llmJsonStub
   ctx._set('llm', { stream: async function* () { llmCalls += 1; yield { type: 'text-delta', text: '{}' }; yield { type: 'finish', reason: 'completed' } } })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd20-'))
+  const dir = mkTmpDir('cortex-wd20-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
   const rule = watchdog.addTaskList({ target: { workspaceId: 'ws-1' }, name: '序列', tasks: ['任务一', '任务二', '任务三'] })
@@ -858,17 +878,42 @@ test('watchdog #126: 客户端 bundle 自包含形制（id=dsh-cortex/无相对 
     if (spec === 'react') return { useState: (v) => [v, () => {}] } // hover state
     throw new Error(`unexpected require: ${spec}`)
   })
-  assert.deepEqual(exps.inject, ['slots'])
-  // 双槽注册（侧边栏 foot 动作 + 设置弹窗 section 页——互不影响的并列注册）
+  assert.deepEqual(exps.inject, ['slots', 'locale'], '依赖 slots + locale（会话「任务」tab 的 i18n 标签）')
+  // 双槽注册（侧边栏 foot 动作 + 设置弹窗 section 页——互不影响的并列注册）+ 会话「任务」tab（conversation.view）
   const optsList = []
   const comps = {}
+  const dicts = []
   exps.apply({
     slots: {
       inject: (name, lambda) => { lambda() },
       register: (opts, c) => { optsList.push(opts); comps[opts.id] = c; return opts }
-    }
+    },
+    effect: (fn) => { fn() },
+    // locale.bind 返回"查词典"函数（DSH 语义：未命中返回键名）——本桩返回键名，
+    // 用于校验 bundle 在**词典未覆盖**时回退中文而非把键名显示给用户
+    locale: { register: (id, d) => { dicts.push({ id: id, d: d }) }, bind: () => (k) => k }
   })
-  assert.equal(optsList.length, 2, '注册两个槽（sidebar.footer.action + settings.section）')
+  assert.equal(optsList.length, 3, '注册三个槽（sidebar.footer.action + settings.section + conversation.view）')
+  // 词典注册：单一来源 L10N → zh/en 两套完整词典（key 集合一致，防止"注册的键"与"用到的键"漂移）
+  const dict = dicts.find((x) => x.id === 'cortex')
+  assert.ok(dict, 'locale 词典已注册（id=cortex）')
+  const zhKeys = Object.keys(dict.d.zh || {})
+  const enKeys = Object.keys(dict.d.en || {})
+  assert.ok(zhKeys.length >= 100, `面板词典应覆盖全部界面文案（当前 ${zhKeys.length} 键）`)
+  assert.deepEqual(enKeys, zhKeys, 'zh/en 词典键集合必须一致（否则英文界面漏词条→回退中文）')
+  assert.ok(zhKeys.includes('tasks.title') && zhKeys.includes('status.running') && zhKeys.includes('btn.approve'), '关键键齐备（tab 名/状态/操作）')
+  // 会话「任务」tab：id/order/label/inject 契约（order 20 置于「轨迹」10 右侧）
+  const taskOpt = optsList.find((o) => o.id === 'cortex-tasks')
+  assert.ok(taskOpt, 'conversation.view 槽已注册（任务 tab）')
+  assert.equal(taskOpt.name, 'conversation.view', '槽名 conversation.view')
+  assert.equal(taskOpt.order, 20, 'order 20 位于「轨迹」(10) 右侧')
+  assert.equal(typeof taskOpt.label, 'function', 'label 走 i18n 函数')
+  assert.equal(taskOpt.label(), '任务', 'label 查词典；未命中时回退中文基准值（不把键名显示给用户）')
+  assert.equal(typeof taskOpt.inject, 'function', 'inject 注入 sessionId/baseUrl')
+  const inj = taskOpt.inject('s1')
+  assert.equal(inj.sessionId, 's1', 'inject 透传会话 id')
+  assert.ok(String(inj.baseUrl).startsWith('http://127.0.0.1:'), 'inject 注入控制台 baseUrl')
+  assert.ok(comps['cortex-tasks'], '任务面板组件已注册')
   const opt = optsList.find((o) => o.id === 'cortex-watchdog')
   const comp = comps['cortex-watchdog']
   assert.equal(opt.id, 'cortex-watchdog')
@@ -893,7 +938,9 @@ test('watchdog #126: 客户端 bundle 自包含形制（id=dsh-cortex/无相对 
   // 设置弹窗 section：id/name/label 契约 + 内容列组件（点击开控制台按钮）
   const secOpt = optsList.find((o) => o.id === 'cortex')
   assert.equal(secOpt.name, 'settings.section', 'settings.section 槽（设置弹窗左侧 nav）')
-  assert.equal(secOpt.label, 'Cortex 控制台', 'nav 标签')
+  assert.equal(secOpt.locale, 'cortex', 'nav 标签走 i18n（与面板同一词典，跟随 DSH 语言设置）')
+  assert.equal(typeof secOpt.label, 'function', 'label 为惰性函数（语言切换后重新取值）')
+  assert.equal(secOpt.label(), 'Cortex 控制台', 'nav 标签（词典未覆盖时回退中文基准值）')
   const sec = comps['cortex']({ close: () => {} })
   assert.equal(sec.type, 'div', 'section 内容列挂载')
   const buttons = sec.props.children[2].props.children
@@ -910,7 +957,7 @@ test('watchdog: remedy 回注失败 stall——不推进 lastInjectedAt、guard 
   llm.state.output = { met: false, score: 0.4, summary: '未达标', issues: ['a'], remediation: '继续推进目标' }
   ctx._set('llm', llm.stub())
   ctx._set('agents', { get: () => agent })
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-wd-stall-'))
+  const dir = mkTmpDir('cortex-wd-stall-')
   const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
   const watchdog = new WatchdogService(ctx, { tickMs: 0, metThreshold: 0.7 }, svc)
   const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['目标甲'], maxRounds: 5 } })

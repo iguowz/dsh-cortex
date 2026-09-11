@@ -45,22 +45,27 @@ try {
   check('时间线模型列无硬编码/内部标签', false, e.message)
 }
 
-// 3. A 调用记账：最近 24h 的 A 记录必须含真实会话模型名（非内部标签）——
-// 原断言 `realModelRecords.length >= 0` 恒 true，形同虚设；改为真实校验：
-// 窗口内有新记录则必须全部为真实模型名；无记录则明示"无法验证"（不是 PASS 却也不 FAIL）
+// 3. A 调用记账：**重启之后**的 A 记录必须含真实会话模型名（非内部标签）。
+// 窗口口径修正：原先只看"近 24h"，会把重启前的历史兜底名（deepseek-v4-pro）也算进来 →
+// 健康系统被报成 FAIL（假信号）。现以最新一次装载时间（mounted.json/mountedAt）为下界，
+// 只校验重启后写入的行；重启后尚无记录则明示"无法验证"（不是 PASS 却也不 FAIL）。
+const mountedAt = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(stateDir, 'mounted.json'), 'utf8')).mountedAt ?? null } catch { return null }
+})()
+const sinceMs = Math.max(Date.now() - 24 * 3600 * 1000, Number.isFinite(Date.parse(mountedAt ?? '')) ? Date.parse(mountedAt) : 0)
 const usage = svc.store.query('usage', () => true)
 const aRecords = usage.filter((u) => u.role === 'A')
 const recentA = aRecords.filter((u) => {
   const t = Date.parse(u.at ?? u.createdAt ?? '')
-  return Number.isFinite(t) && Date.now() - t < 24 * 3600 * 1000
+  return Number.isFinite(t) && t >= sinceMs
 })
 // 排除硬编码模型名（'deepseek-v4-pro' 兜底同属非真实会话模型——A 记录必带会话选择模型）
 const labelLike = (m) => !String(m ?? '').includes('主模型') && !String(m ?? '').includes('A(') && !String(m ?? '').startsWith('deepseek-v4-pro') && String(m ?? '').length > 0
 if (recentA.length === 0) {
-  check('A 调用记账含真实会话模型记录', true, '近 24h 无 A 记录，无法验证（重启后首次对话将产生新记录）')
+  check('A 调用记账含真实会话模型记录', true, `重启后（${mountedAt ?? '未知'}）尚无 A 记录，无法验证（下一次对话将产生新记录）`)
 } else {
   const ok = recentA.every((u) => labelLike(u.model))
-  check('A 调用记账含真实会话模型记录', ok, `近 24h A 调用 ${recentA.length} 条${ok ? '' : '（含内部标签记录: ' + recentA.filter((u) => !labelLike(u.model)).map((u) => u.model).join(',') + '——应含真实会话模型名）'}`)
+  check('A 调用记账含真实会话模型记录', ok, `重启后 A 调用 ${recentA.length} 条${ok ? '' : '（含内部标签记录: ' + recentA.filter((u) => !labelLike(u.model)).map((u) => u.model).join(',') + '——应含真实会话模型名）'}`)
 }
 
 // 4. 模型注册表状态
@@ -101,6 +106,18 @@ const samples = rowCount('routing_samples')
 const calib = rowCount('evaluator_calibration')
 const transfers = rowCount('budget_transfers')
 check('学习链实体（样本/校准/转移台账）', samples <= 2050 && calib <= 550, `routing_samples=${samples} evaluator_calibration=${calib} budget_transfers=${transfers}`)
+
+// 8. 人工介入通道（跨模式）：状态可读 + 每条带"问题/选项/建议动作" + 未结项/未送达口径可算。
+// 该自检在重启后回答"需要人拍板的事是否真的能被看到"——此前只有账本/面板，无对话唤起（用户缺陷反馈）。
+try {
+  const list = svc.interactionsApi('list', { limit: 50 })
+  const shapeOk = list.ok === true && typeof list.open === 'number' && typeof list.undelivered === 'number'
+    && Array.isArray(list.interactions) && list.interactions.every((v) => typeof v.question === 'string' && v.question.length > 0 && Array.isArray(v.options))
+  check('人工介入通道可读且契约完整', shapeOk,
+    `待答 ${list.open}｜已问过 ${list.acked}｜已处理 ${list.resolved}｜未送达 ${list.undelivered}${list.interactions[0] ? `｜示例：${list.interactions[0].kindLabel}·${String(list.interactions[0].question).slice(0, 40)}` : ''}`)
+} catch (e) {
+  check('人工介入通道可读且契约完整', false, e.message)
+}
 
 console.log(failures === 0 ? '\n全部通过 ✓' : `\n${failures} 项失败 ✗`)
 process.exit(failures === 0 ? 0 : 1)

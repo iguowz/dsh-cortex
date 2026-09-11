@@ -30,8 +30,24 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 | 策略中心 | `cortex_policy` / `cortex_strategy_match` | 指纹相似度三档复用、版本化策略、跳层任务树建议 |
 | KPI | `cortex_report` | 监督者调用/任务、**A 成本构成（aByKind：start/decompose/review/…按调用类型分解）**、监督杠杆、vs 主模型直接执行节省率（负值给出编排开销警告）、质量、策略复用率 |
 | 缓存与漂移 | 引擎内置 | **L1 精确 + L2 语义（近重复文本相似度，保守阈值 0.88，可关闭）+ L3 跨任务组件复用**；模型**漂移监控**（vs 静态基线 → 路由自动降权，注册表/矩阵可见） |
-| 本地控制台 | `/cortex ui` / 8788 | 趋势 / 时间线 / 模型注册表 / 能力矩阵（4 指标 + **各维度 mini 行**）/ 评测中心（用例库 + 结果表）；中英 i18n、昼夜主题、元/美元展示切换、SSE 实时 |
+| 本地控制台 | `/cortex ui` / 8788 | 趋势 / 时间线 / 模型注册表 / 能力矩阵（4 指标 + **各维度 mini 行**）/ 评测中心 / L0 能力 / 学习链 / 部门；中英 i18n **跟随 DSH「通用设置 → 语言」**（控制台读写同一份 `locale` 设置，页头按钮经官方设置服务写回，所有已开控制台经 SSE 即时跟随；无设置服务的独立控制台只读跟随文档并明确提示）、昼夜主题、元/美元展示切换、SSE 实时；**不再展示任何全局模式指示**（模式是任务属性），任务列表逐行标「部门」徽标 |
+| **组织模式（部门探针与治理）** | `cortex_start.organization_mode` / `cortex_probe` | **组织模式是任务属性**（`standard` / `department` / `auto`——auto 按**难度**判定 = max(复杂度, 规模, 风险)，阈值 `organizationAutoThreshold` 0.75；**显式声明优先**）。部门模式叠加：内置 **8 个探针**（需求/研发/测试/安全/合规/发布/运维/知识，自定义只增不改不删）+ 管辖范围/工具上限/质量下限/预算份额 + **授权档 P0–P4**（观察/建议/执行/决策/否决）+ **Rule-First fail-closed 治理**（`pass/review/veto`，否决冻结该节点**及其下游**，仅显式 `lift` 可解）+ **哈希链账本**（`governance.jsonl`，可 `verify`）+ **事件总线 × 订阅 → 确定性待办**（`intents.jsonl`）+ **对抗治理复核** + **关键操作批准链**（否决解除/P4 授予/启用治理须批准后才生效）+ **探针预算硬配额** + 派遣优先级与 ROI 排名——全部留痕、全部按任务可选 |
+| **人工介入** | 引擎 + `cortex_probe interactions` | 规则判定"必须由人回答"（关键操作待批 / 否决确认 / 冲突裁决 / 人工审核 / 主模型深挖 / 部门预算）时登记问题+选项+建议动作，**无人值守路径主动唤起对话**让主模型向用户提问（去重、合并、投递留痕 `interactions.jsonl`）；绝不替用户拍板。控制台刻意不设第二处待办入口（问题在对话里问，数据面 `/api/interactions` 仍供脚本消费） |
+| 阶段三控制面 | `cortex_execute.control` / 控制台 / CLI | **准入队列**（全局 + 单任务双限，轮转发号，大任务不饿死小任务）、**工作流控制**（`pause`/`resume`/`terminate`/单节点 `isolate`——取消在飞调用、不伪造成失败态）、**审查协议与提示模板库**（版本化、追加式、含契约缺口自检） |
+| 自优化 | 控制台「学习链」/ `/cortex` | 基于已落库事实（KPI/队列/执行画像/学习链样本）的**有界**调参建议，仅在显式点击后按置信阈值与单次上限应用，每次留痕；路由权重学习（suggest/apply/rollback）、预算再平衡台账、评价器校准样本、审计快照 |
 | 看门狗 | `/cortex watchdog` / `/watchdog` | 跨工作区定时任务注入 + 目标达成自动评估改进循环：**定时 schedule**（`--at/--after/--every`，every ≥300s）经官方 inbox 通道（`agent.followup`——绝不手工写会话事件）注入；**目标循环 goal-loop**（设目标；注入/执行的任务完成后强模型围绕目标客观评估对话并回注改进意见，直至判定达成（met+score **双保险**）或达 `maxRounds`）；**任务清单 task-list**（有序任务链，前一项完成自动推进下一项）；**工作区间**（全局 `ws window <HH:MM-HH:MM>`，支持跨午夜/days）；startAt/endAt；跨工作区目标（`ws:` / `session:` / `workspaceId` / `workspacePath`）；Web 管理页 `/watchdog` + `/api/watchdog/*`；**连续 2 次评估失败 → 规则终态化 failed**（可观测） |
+
+## 近期主要改动
+
+初始版本之后新增能力的浓缩记录（逐轮证据见 `docs/开发任务清单.md`）：
+
+- **组织模式——部门探针与治理**（`cortex_probe`、`cortex_start.organization_mode`）：模式是**任务属性**（`standard` / `department` / `auto` = 引擎按**难度**判定 = max(复杂度, 规模, 风险)，阈值 `organizationAutoThreshold` 0.75；**显式声明优先**；领域/能力标签**刻意不计入**难度）。部门模式叠加 8 个内置探针（自定义只增不改不删）、**授权档 P0–P4**、**Rule-First fail-closed 治理**（`pass/review/veto`，否决冻结节点**及其下游**，仅显式 `lift` 可解）、**哈希链账本**（可 `verify`）、**事件总线 × 订阅 → 确定性待办**、**对抗治理复核**、**关键操作批准链**、**探针预算硬配额**、派遣优先级与 ROI 排名。部门模式是**标准模式之上的一层**——不引入自己的模型池、过滤或路由口径。
+- **人工介入**：规则要求"人必须回答"的问题（关键操作待批/否决确认/冲突裁决/人工审核/主模型深挖/部门预算）连同选项与建议动作登记，无人值守时引擎**主动唤起对话**让主模型提问——去重、合并、投递留痕；控制台刻意不设第二处待办入口（问题在对话里问，`/api/interactions` 与 `cortex_probe interactions` 仍供脚本消费）。
+- **阶段三控制面**：准入队列（全局 + 单任务、轮转发号）、工作流控制（`pause`/`resume`/`terminate`/单节点 `isolate`）、审查协议与提示模板（版本化、追加式、契约缺口自检）、自优化建议（护栏 + 台账）、路由权重学习、预算再平衡与审计快照——控制台「学习链」可见，`/cortex control|tune|org|gate|protocols` 可达。
+- **控制台语言跟随 DSH 通用设置**：`lib/locale.js` 读宿主 `locale` 偏好（设置服务优先、`settings.yaml` 只读回退），写回走官方设置服务；页头按钮即切换，所有已开控制台经 SSE 跟随（并有存储事件/心跳兜底，宿主事件缺失也不会静默卡住页面），首屏即带语言。会话「任务」面板注册**一份 `cortex` 词典（中英）**，全部标签/状态/按钮走它。
+- **控制台瘦身**：全局组织模式切换**与**「默认模式」徽标一并下线（模式按任务，任务行仍标自己的模式徽标）、「需你操作」块下线；其余面板（探针/责任分工/授权档/账本/待办优先级/待办与待批/回报率/学习链/L0/评测）统一业务措辞，不出现框架名与原始 JSON。
+- **质量与路由深度**：Gate3.5 红队复核、各维度能力画像（`dims_profile`，EMA，评测与生产 Gate2/评审双路回写）、**漂移监控**（自动路由降权）、性价比 + Pareto 前沿、静态基准重置、生效价覆盖（三级优先级）、L1/L2/L3 缓存、`type:"compute"` 引擎确定性统计、**L0 确定性工具库**（运行时生成 + 沙箱校验后入库）。
+- **可维护性**：抽出 `lib/engine/util.js` 收敛 9 组重复实现；浏览器 bundle 的界面文案集中到一份词典（回归用例禁止 bundle 内写死中文）；带证据清理死导出/死样式/无用脚本。
 
 ## 安装与自动启用
 
@@ -45,7 +61,7 @@ yarn add dsh-cortex            # 或：npm install dsh-cortex
 
 # 注册进 DSH profile 并启动
 npx @deepseek-ai/dsh plugin --profile web add dsh-cortex
-npx @deepseek-ai/dsh web        # 启动——13 个 cortex_* 工具已可用
+npx @deepseek-ai/dsh web        # 启动——14 个 cortex_* 工具已可用
 ```
 
 **从本地仓库安装（开发模式）：**
@@ -69,15 +85,16 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 
 ## 操作与命令
 
-### 1. 智能体工具（13 个——监督者主模型自主调用）
+### 1. 智能体工具（14 个——监督者主模型自主调用）
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `cortex_start` | 创建任务（画像 → 指纹 → 策略匹配 → 预算池） | `goal`、`profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`、`input` |
+| `cortex_start` | 创建任务（画像 → 指纹 → 策略匹配 → 预算池） | `goal`、`profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`、`input`、**`organization_mode?`（standard\|department\|auto——按任务选择；显式优先于 auto；回执带 `organizationMode{mode,source,reason,difficulty?}`）** |
 | `cortex_strategy_match` | 策略中心查询（相似度三档复用判定） | `profile` |
-| `cortex_decompose` | 拆解父节点（安全边界 / DAG / 重规划） | `task_id`、`parent_id?`、`replace?`、`children[{goal, task_type, capability, output_schema, quality_target?, tool_allow?, depends_on?, type?}]` |
-| `cortex_execute` | 路由执行（Gate0/1[/2]、缓存、记账） | `task_id`、`node_id?`/`node_ids?`、`recursive?`、`mode?`（costFirst|balanced|qualityFirst）、`multi_vote?`、`max_parallel?`、`force_models?`、`evaluate?`（none|gate2）、`max_delegations?` |
+| `cortex_decompose` | 拆解父节点（安全边界 / DAG / 重规划；**大文本 split** 自动拆 N 个分片执行 + 1 个聚合） | `task_id`、`parent_id?`、`replace?`、`children[{goal, task_type, capability, output_schema, quality_target?, tool_allow?, depends_on?, type?, split?}]` |
+| `cortex_execute` | 路由执行（Gate0/1[/2]、缓存、记账；`control` 工作流控制） | `task_id`、`node_id?`/`node_ids?`、`recursive?`、`mode?`（costFirst|balanced|qualityFirst）、`multi_vote?`、`max_parallel?`、`force_models?`、`evaluate?`（none|gate2）、`max_delegations?`、`control?` |
 | `cortex_review` | Gate3 批量验收（决策附节点质量/自检快照；**Gate3.5 红队复核**） | `task_id`、`decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]`、`auto?`、`red_team?` |
+| `cortex_probe` | **部门与治理**（探针/任务级模式/授权档/账本/派遣/ROI/待办与待批/人工介入/否决与解除/预算） | `action`（list\|show\|add\|enable\|disable\|policy\|assign\|mode\|authority\|authority-reset\|ledger\|verify\|dispatch\|roi\|intents\|intent-ack\|intent-resolve\|interactions\|interaction-ack\|interaction-resolve\|subscriptions\|approve\|veto\|lift）、`task_id?`、`node_id?`、`probe_id?`、`mode?`、`policy?`、`reason?` |
 | `cortex_recover` | 恢复决策树（retry/switch/upgrade 引擎内重执行） | `task_id`、`node_id?` |
 | `cortex_policy` | 成功任务沉淀策略 | `task_id`、`note?` |
 | `cortex_report` | KPI 报表（任务/全局） | `task_id?` |
@@ -106,6 +123,10 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 | `/cortex routing [suggest\|show\|apply\|rollback]` | 路由权重学习：样本驱动权重建议（suggest）、查看当前（show）、一键应用（apply）、回滚（rollback）——由每节点路由样本 + 漂移驱动，学习链产出建议（应用前不生效） |
 | `/cortex budget` | 预算再平衡：共享池余额 + 台账（动态回收/再分配，终态回收） |
 | `/cortex calibration` | 评价器校准链：评审 vs 自检 vs 终态的历史矛盾样本 |
+| `/cortex org [mode <standard\|department\|auto> [task]\|dispatch [task]\|roi [task]\|intents\|ledger [probe]]` | 部门与治理：任务级模式（或缺省改全局默认）、派遣优先级、部门回报率、待办与待批、账本查看 |
+| `/cortex gate <interactions\|approve\|veto\|lift\|protocols>` | 治理门：待人工回答的问题、批准挂起的关键操作、显式否决/解除、审查协议与提示模板 |
+| `/cortex control <status\|pause\|resume\|terminate\|isolate\|unisolate\|purge> [task] [node]` | 阶段三工作流控制（准入队列快照 + 单任务/单节点控制）与审计清理 |
+| `/cortex tune [apply\|history]` | 自优化建议（缺省 dry-run）/ 按护栏应用 / 台账 |
 | `/cortex help` | 命令用法 |
 
 > **强制模式**：`/cortex <你的任务文本>`（未知子命令但带自由文本）→ 强制走 Cortex 流水线——**模型接管优先**（需求经 DSH 官方 inbox 通道 `agent.followup` 注入对话流，主模型自主执行拆解/子任务工具；headless 无注入通道时由引擎直跑 `cortex_start → 拆解 → 子模型执行 → review → policy`）。
@@ -115,12 +136,23 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 ```
 GET  /api/overview · /api/timeline?hours=all|24|168 · /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
-     /api/evaluate/status · /api/task/<id> · /api/events（SSE 实时）
+     /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events（SSE 实时）
+     /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
+     /api/protocols[?task=<id>] · /api/tune · /api/budget · /api/routing
+     /api/kpi-snapshots · /api/lang · /api/watchdog/calibration
 POST /api/models/<id>            {enabled?: boolean, preferred?: boolean, reason?: string}   // reason = 偏好内容（页面必填）
      /api/matrix/reset           （清除评测回写）
      /api/eval-cases             {action: add|remove|save, ...}
      /api/capabilities           {name, description?}
      /api/evaluate               {models?, cases?, use_saved?}（后台真实运行）
+     /api/tasks/<id>             （DELETE——删除历史任务及其节点/执行记录）
+     /api/tasks/<id>/control     {action: pause|resume|terminate|isolate|unisolate}
+     /api/control/purge          {kinds?, reason?}（审计清理，维护动作本身留痕）
+     /api/organization           {action: mode|assign|approve|intent-ack|intent-resolve|interaction-ack|interaction-resolve, ...}（白名单）
+     /api/interactions           {action: ack|resolve, id, note?}
+     /api/protocols              {protocol?|template?}（版本化追加式写入）
+     /api/lang                   GET → {value, writable, pushed, settingsFile}（控制台语言跟随 DSH 通用设置）
+                                 POST {lang} → 经官方设置服务写入宿主 `locale` 设置
      /api/watchdog               {action: add-task|add-goal|pause|resume|remove|run|window-set|window-clear|ws-add, ...}（白名单）
 GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门狗管理页，复用 /api/events SSE）
 ```
@@ -185,8 +217,14 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 ## 开发与测试
 
 ```bash
-npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟）——292 个
-node tools/verify-post-restart.mjs         # 重启后自检（7 项：含 JSONL 完整性/策略引用/学习链实体）
+npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——512 个
+node scripts/mock-flow-scenario.mjs        # **Mock 完整流程场景矩阵**（成功/失败/修正/恢复/治理/介入/部门×标准同构，9/9，零模型调用）
+node scripts/org-scenario.mjs              # 部门探针与治理场景矩阵（含任务级组织模式，17/17，零模型调用）
+node scripts/phase3-scenario.mjs           # 阶段三场景矩阵（队列/控制/协议/自优化，6/6，零模型调用）
+node scripts/verify-http-org.mjs           # 治理 REST 端到端（含人工介入数据面与任务级模式，40/40）
+node tools/verify-post-restart.mjs         # 重启后自检（8 项：含 JSONL 完整性/策略引用/学习链实体/人工介入通道）
+node tools/verify-live.mjs [baseUrl]       # **实时实例自检**（35 项，只读零模型调用）：页面标记（已下线 UI 不出现、新 UI 存在）+ 组织/介入/任务/控制/协议/自优化/总览 + 路由权重数据面与页面渲染 + **控制台语言跟随（/api/lang + 首屏标记）** + 任务级模式字段
+node scripts/verify-server.mjs             # 隔离控制台（缺省**临时状态目录**、退出即删；要看真实数据需显式传 CORTEX_VERIFY_STATE_DIR）
 node tools/smoke-ui.mjs                    # 页面脚本语法 + SSE + 模型启停
 ```
 
@@ -196,16 +234,19 @@ node tools/smoke-ui.mjs                    # 页面脚本语法 + SSE + 模型�
 
 ```
 app-pkg/index.js   入口转发包装器（rollout 缓存穿透，与 dsh-tssdp 同模式）
-lib/index.js       插件入口（name/inject/Config/apply + 生命周期）
+app-pkg/client.js  浏览器端 bundle（侧边栏按钮 + 设置弹窗 section + 会话「任务」tab）
+lib/index.js       插件入口（name/inject/apply + 生命周期、语言跟随桥）
 lib/service.js     CortexService 门面（工具背后高层操作）
-lib/tools.js       13 个智能体工具
+lib/tools.js       14 个智能体工具
 lib/cli.js         /cortex 命令组
-lib/ui-server.js   本地 Web 控制台（127.0.0.1:8788）
+lib/ui-server.js   本地 Web 控制台（127.0.0.1:8788）+ 看门狗管理页
+lib/locale.js      控制台语言桥（DSH 通用设置的 locale；读设置服务或 settings.yaml，写走官方设置服务）
 lib/watchdog.js    跨工作区定时任务注入 + 目标循环干预（remedy）
 lib/watchdog-cli.js /cortex watchdog 命令处理器
-lib/engine/*.js    纯函数引擎（fingerprint/router/budget/quality/recovery/store/executor/kpi/granularity/compute/l0/weight-learn/calibration/peak/state-reset）
+lib/engine/*.js    纯函数引擎（fingerprint/router/budget/quality/recovery/store/executor/kpi/granularity/compute/l0/weight-learn/calibration/peak/state-reset/probe/governance/protocols/interaction/queue/self-tune/task-view/bus/util）
 config/models.yaml 模型注册表（可覆盖）
-test/              node --test 测试
+test/              node --test 测试（含 mock-flow：由 mock 宿主驱动的完整流水线）
+scripts/           场景矩阵 + 共享 mock 宿主（mock-host.mjs 供测试与脚本复用）
 tools/             验证/开发脚本
 ```
 

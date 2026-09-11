@@ -2,14 +2,34 @@
  * 汇率服务单测：注入 fetcher（无真实网络）。
  * 覆盖：无缓存拉取落库 + 当日二次调用不重复拉取；拉取失败回退默认/旧缓存；过期缓存触发重拉。
  */
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRateService, readRate, writeRate, todayKey, DEFAULT_USD_CNY, parseApiDate, fetchUsdCnyWeb, rateFetcherFor } from '../lib/rate.js'
 
-const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-rate-'))
+// 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
+// 否则每次运行都会在系统临时目录累积上百个 cortex-* 目录（实测累积数万个，纯垃圾）。
+const TMP_DIRS = []
+function mkTmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  TMP_DIRS.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* 清理失败不影响测试结论 */ }
+  }
+})
+process.on('exit', () => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }) } catch { /* 退出兜底：失败即放弃 */ }
+  }
+})
+
+
+const dir = () => mkTmpDir('cortex-rate-')
 const tick = () => new Promise((r) => setTimeout(r, 30))
 
 test('rate: 无缓存 → 后台拉取落库，当日二次调用不重复拉取', async () => {
@@ -145,7 +165,7 @@ test('rate: 接口时间字段解析为 YYYY-MM-DD（er-api 格式防"永不过�
 
 
 test('rate: 读缓存 TTL——盘上变更 10s 内不重复读；TTL 过期重读', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-rate-ttl-'))
+  const dir = mkTmpDir('cx-rate-ttl-')
   const base = { rate: 7.2, source: 'er-api', date: todayKey(), fetchedAt: null, lastAttemptAt: null, todayAttempts: 0 }
   writeRate(dir, { ...base })
   let nowMs = Date.now()

@@ -6,12 +6,32 @@
  *  3. 端到端流程：start → decompose → execute(失败路径) → review → recover → policy → report；
  *  4. 装载心跳 mounted.json 写入。
  */
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { resetStateDir } from '../lib/cli.js'
+
+// 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
+// 否则每次运行都会在系统临时目录累积上百个 cortex-* 目录（实测累积数万个，纯垃圾）。
+const TMP_DIRS = []
+function mkTmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  TMP_DIRS.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* 清理失败不影响测试结论 */ }
+  }
+})
+process.on('exit', () => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }) } catch { /* 退出兜底：失败即放弃 */ }
+  }
+})
+
 
 const PLUGIN_URL = new URL('../app-pkg/index.js', import.meta.url).href
 
@@ -75,7 +95,7 @@ function makeMockCtx(stateDir, extraGet) {
 }
 
 test('插件契约与装载（apply 注册 13 工具 + /cortex 命令 + 心跳）', async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-plugin-'))
+  const stateDir = mkTmpDir('cortex-plugin-')
   const mod = await import(PLUGIN_URL)
   assert.equal(mod.name, 'cortex')
   assert.deepEqual(mod.inject, ['commands', 'tools'])
@@ -179,7 +199,7 @@ test('/cortex 强制编排生效——默认分支调用自动流水线（此前
 
 
 test('端到端流程冒烟：start → decompose → execute → review → recover → policy → report', async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-e2e-'))
+  const stateDir = mkTmpDir('cortex-e2e-')
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
   await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
@@ -228,6 +248,23 @@ test('端到端流程冒烟：start → decompose → execute → review → rec
   }, { agent: parent, signal: new AbortController().signal })
   assert.equal(voted.results.length, 1)
   assert.equal(voted.results[0].multiVote.length, 2, '多模型投票应记录每个模型的执行结果')
+  // 阶段三：交付要求模板（probe+taskType 匹配）应记入 attempt，使"模板是否生效"可观测
+  // （mock ctx 不暴露 service → 直接读落库的 attempts.jsonl；store 按行追加，解析即得）
+  const tplAttempts = fs.readFileSync(path.join(stateDir, 'attempts.jsonl'), 'utf8').split('\n').filter(Boolean)
+    .map((l) => JSON.parse(l)).filter((a) => a.nodeId === 'T0.2')
+  assert.ok(tplAttempts.length > 0, '应有尝试记录')
+  assert.ok(tplAttempts.every((a) => Object.prototype.hasOwnProperty.call(a, 'promptTemplate')), 'attempt 应含 promptTemplate 字段')
+  // fact_extraction 无专用模板 → 四级特异性回落到通用兜底模板（并如实记录，便于审计"到底注入了什么"）
+  assert.ok(tplAttempts.some((a) => a.promptTemplate === 'general-fallback'), `应记录命中的模板 id（实际 ${tplAttempts.map((a) => a.promptTemplate).join('/')}）`)
+  // 专用模板同样可命中（structured_extraction → extract-records）
+  const seNode = await tool('cortex_decompose').execute({
+    task_id: started.taskId, parent_id: 'T0',
+    children: [{ goal: '抽取结构化字段', task_type: 'structured_extraction', capability: ['structured_extraction'] }]
+  }, { agent: parent, signal: new AbortController().signal })
+  await tool('cortex_execute').execute({ task_id: started.taskId, node_ids: [seNode.created[0].id] }, { agent: parent, signal: new AbortController().signal })
+  const seAttempts = fs.readFileSync(path.join(stateDir, 'attempts.jsonl'), 'utf8').split('\n').filter(Boolean)
+    .map((l) => JSON.parse(l)).filter((a) => a.nodeId === seNode.created[0].id)
+  assert.ok(seAttempts.some((a) => a.promptTemplate === 'extract-records'), `structured_extraction 应命中专用模板（实际 ${seAttempts.map((a) => a.promptTemplate).join('/')}）`)
   // 3c. 敏感档重复投票（/V3）：M 档（统计/视觉/规划）自动 repeat_vote；显式 repeat_vote=4 覆盖
   const votedRepeat = await tool('cortex_execute').execute({
     task_id: started.taskId, node_ids: ['T0.4'], repeat_vote: 4
@@ -273,7 +310,7 @@ test('端到端流程冒烟：start → decompose → execute → review → rec
 })
 
 test('cortex 命令：task/trace/kpi/help 可执行', async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cmd-'))
+  const stateDir = mkTmpDir('cortex-cmd-')
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
   await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
@@ -288,7 +325,7 @@ test('cortex 命令：task/trace/kpi/help 可执行', async () => {
 })
 
 test('cortex reset：resetStateDir 删除状态数据文件、保留无关文件', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-reset-'))
+  const dir = mkTmpDir('cortex-reset-')
   for (const f of ['tasks.jsonl', 'attempts.jsonl', 'fx_rate.json', 'model_states.json', 'profile_overrides.json', 'mounted.json', 'keep.txt', 'x.tmp']) {
     fs.writeFileSync(path.join(dir, f), '{}', 'utf8')
   }
@@ -301,7 +338,7 @@ test('cortex reset：resetStateDir 删除状态数据文件、保留无关文件
 
 test('cortex: 编排纪律条件注入（systemPrompt.context，未在 Cortex 任务中才注入）与工具描述引导', async () => {
   // 无 systemPrompt 服务：apply 不抛错（兼容旧/精简部署）
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-disc-'))
+  const stateDir = mkTmpDir('cortex-disc-')
   let mod = await import(PLUGIN_URL)
   await mod.apply(makeMockCtx(stateDir), { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
   // 有 systemPrompt 服务：注册动态 context（text 为函数，无活跃任务 → 注入纪律；有活跃任务 → 空文本不注入）
@@ -316,14 +353,17 @@ test('cortex: 编排纪律条件注入（systemPrompt.context，未在 Cortex �
   assert.equal(registered.name, 'cortex-orchestration-discipline')
   const text = registered.text()
   assert.ok(typeof text === 'string' && text.length > 0, '无活跃任务时应注入纪律')
-  assert.ok(text.includes('Qwen3.8-9B-GGUF') && text.includes('子模型'), '纪律应指明子模型执行与工具模型')
-  // disciplineText 与配置解耦：不同模型名/未配置时的文案（不硬编码具体模型）
+  assert.ok(text.includes('Qwen3.8-9B-GGUF') && text.includes('子模型'), '纪律应指明子模型执行与兜底模型')
+  // disciplineText 与配置解耦：不同模型名/未配置时的文案（不硬编码具体模型）+ 兜底语义
   const { disciplineText } = await import('../lib/index.js') // 纯函数直连入口（app-pkg 转发器只转发 apply）
-  assert.ok(disciplineText(null).includes('低成本子模型') && !disciplineText(null).includes('GGUF'), '未配置工具模型 → 通用称谓')
-  assert.ok(disciplineText('my-local-exec').includes('my-local-exec') && !disciplineText('my-local-exec').includes('Qwen3.8-9B-GGUF'), '自定义工具模型应原样呈现，不残留硬编码')
+  assert.ok(disciplineText(null).includes('按能力自动匹配') && disciplineText(null).includes('无兜底') && !disciplineText(null).includes('GGUF'), '未配置兜底模型 → 按能力自动匹配（无兜底：匹配不到则报错）')
+  assert.ok(disciplineText('my-local-exec').includes('兜底 my-local-exec') && !disciplineText('my-local-exec').includes('Qwen3.8-9B-GGUF'), '配置的兜底模型应原样呈现，不残留硬编码')
+  // 需人工确认的纪律（跨模式）：工具结果提示"需与用户交互"时必须向用户提问并关闭介入项——
+  // 否则"引擎判定了要人拍板"只停在数据层，对话里不弹交互（本次修复点）
+  assert.ok(disciplineText(null).includes('需与用户交互') && disciplineText(null).includes('ask_user_question') && disciplineText(null).includes('interaction-resolve'), '纪律应要求主模型用提问工具向用户确认并关闭介入项')
   // 有活跃 Cortex 任务 → 不注入（已在流程中按流程执行）
   const mod2 = await import(PLUGIN_URL)
-  const stateDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-disc2-'))
+  const stateDir2 = mkTmpDir('cortex-disc2-')
   let registered2 = null
   const ctx2 = makeMockCtx(stateDir2, (n) => (n === 'systemPrompt' ? {
     context: (c) => { registered2 = c; return () => {} },
@@ -336,6 +376,31 @@ test('cortex: 编排纪律条件注入（systemPrompt.context，未在 Cortex �
   // cortex_start 描述应引导常规任务默认走编排
   const startTool = ctx._tools.find((t) => t.name === 'cortex_start')
   assert.ok(startTool && startTool.description.includes('默认入口'), 'cortex_start 应描述为常规任务默认入口')
+})
+
+test('router 能力中文标签与控制台 cap.* 词条一致（偏好文案匹配依赖该词表，防两处漂移）', async () => {
+  const { CAPABILITY_LABELS_ZH } = await import('../lib/engine/router.js')
+  const { renderPage } = await import('../lib/ui-server.js')
+  const html = renderPage()
+  for (const [cap, zh] of Object.entries(CAPABILITY_LABELS_ZH)) {
+    assert.ok(html.includes(`'cap.${cap}'`), `控制台缺少能力词条 cap.${cap}`)
+    assert.ok(html.includes(zh), `控制台词条 cap.${cap} 的中文标签应与引擎一致（${zh}）`)
+  }
+})
+
+test('控制台偏好解析展示与 API 字段同源（preferenceParseView: text/caps/parseModel/stale）', async () => {
+  const { renderPage } = await import('../lib/ui-server.js')
+  const html = renderPage()
+  // 渲染片段必须读 preferenceParseView 的字段（此前误用偏好记录的 parsedCaps/parseStale → 页面恒空）
+  assert.ok(html.includes('mods.preferenceParse'), '偏好解析展示应读取 /api/models 的 preferenceParse')
+  assert.ok(html.includes('pp.caps') && html.includes('pp.text'), '展示应按 preferenceParseView 字段渲染（caps/text）')
+  assert.ok(!html.includes('pp.parsedCaps') && !html.includes('pp.parseStale'), '不得再引用偏好记录的字段名（与视图不同源）')
+  const { CortexService } = await import('../lib/service.js')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: process.cwd(), modelsFile: null })
+  const view = svc.preferenceParseView()
+  for (const k of ['text', 'caps', 'parsedAt', 'parseModel', 'stale']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(view, k), `preferenceParseView 应含字段 ${k}`)
+  }
 })
 
 test('页面脚本语法与关键要素（防"加载中"回归：模板串转义/脚本不执行）', async () => {
@@ -515,7 +580,7 @@ test('一键评测真实运行 + 各维度能力评估（页面/服务端要素�
   assert.ok(uiSrc.includes("dimsByCap"), 'matrixPayload 应聚合各维度画像')
 })
 test('compute 节点端到端（decompose 透传 → 引擎执行 → KPI 新指标）', async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-compute-e2e-'))
+  const stateDir = mkTmpDir('cortex-compute-e2e-')
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
   await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
@@ -553,8 +618,47 @@ test('compute 节点端到端（decompose 透传 → 引擎执行 → KPI 新指
   const html = (await import('../lib/ui-server.js')).renderPage()
   assert.ok(html.includes("'kpi.sShare'") && html.includes("'kpi.autonomy'") && html.includes("'kpi.engine'"), '报表卡片 i18n 键应在页面')
 })
+
+test('cortex_probe approve 工具层：等待批准链真正执行（防"未决 Promise → 空结果/错账"回归）', async () => {
+  const stateDir = mkTmpDir('cortex-approve-')
+  const mod = await import(PLUGIN_URL)
+  const ctx = makeMockCtx(stateDir)
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
+  const tool = (name) => ctx._tools.find((t) => t.name === name)
+  const parent = { session: { id: 'session-approve', header: {} }, options: {} }
+  // 切到部门模式（治理面生效）：CLI 通路（工具面不含模式切换——组织模式是运维开关）
+  const cmd = ctx._commands[0].handler
+  assert.equal((await cmd({ rawInput: 'org mode department' })).kind, 'success')
+  // 高风险任务 + 一个节点 → 否决 → 解除否决须人工审批
+  const started = await tool('cortex_start').execute({
+    goal: '高风险安全评审',
+    profile: { task_type: 'security_review', domain: 'security', complexity: 0.4, risk: 0.9, quality_requirement: 0.9, budget_limit: 0.05, capability: ['evaluation'] }
+  }, { agent: parent, signal: new AbortController().signal })
+  await tool('cortex_decompose').execute({
+    task_id: started.taskId, parent_id: 'T0',
+    children: [{ goal: '漏洞检查', task_type: 'security_review', capability: ['evaluation'] }]
+  }, { agent: parent, signal: new AbortController().signal })
+  const vetoed = await tool('cortex_probe').execute({
+    action: 'veto', task_id: started.taskId, node_id: 'T0.1', reason: '漏洞未修'
+  }, { agent: parent, signal: new AbortController().signal })
+  assert.equal(vetoed.ok, true, '否决生效')
+  const pending = await tool('cortex_probe').execute({
+    action: 'lift', task_id: started.taskId, node_id: 'T0.1', reason: '已修复并回归'
+  }, { agent: parent, signal: new AbortController().signal })
+  assert.equal(pending.needsApproval, true, '高风险解除否决挂起待批')
+  // 关键：approve 必须被 await（返回的是最终结果对象，而不是未决 Promise）
+  const approved = await tool('cortex_probe').execute({
+    action: 'approve', request_id: pending.requestId, note: '回归通过'
+  }, { agent: parent, signal: new AbortController().signal })
+  assert.equal(approved.ok, true, 'approve 应返回已决结果（ok 字段存在）')
+  assert.equal(approved.approved, true)
+  assert.equal(approved.op, 'lift')
+  // 待办/订阅视图渲染（工具层文案：中文措辞，不出现原始 JSON）
+  const subs = await tool('cortex_probe').execute({ action: 'subscriptions' }, { agent: parent, signal: new AbortController().signal })
+  assert.ok(subs.subscriptions.length > 0, '订阅矩阵可查')
+})
 test('L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+API / reset 清单）', async () => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-l0-e2e-'))
+  const stateDir = mkTmpDir('cortex-l0-e2e-')
   const mod = await import(PLUGIN_URL)
   const ctx = makeMockCtx(stateDir)
   await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
@@ -609,6 +713,9 @@ test('/cortex models 子命令——enable/disable/未知词不误触 reset', as
     setModelEnabled: async (id, enabled) => { calls.push(['set', id, enabled]); return { modelId: id, enabled } },
     discoverModels: async () => { calls.push(['discover']); return [] },
     resetModelProfiles: () => { calls.push(['reset']); return { models: [], before: [] } },
+    // 兜底执行模型（默认不启用）——列表/子命令读写同一视图
+    executorFallbackView: () => ({ enabled: false, modelId: null, resolvedModelId: null, source: 'primary', primaryModelId: null, available: true, at: null }),
+    setExecutorFallback: (patch) => { calls.push(['fallback', patch]); return { enabled: patch?.enabled !== false, modelId: patch?.modelId ?? null, resolvedModelId: 'deepseek-v4-flash', source: 'configured', primaryModelId: 'deepseek-v4-flash', available: true, at: null } },
     models: [{ id: 'deepseek-v4-flash', tier: 'L1', status: 'active' }]
   }
   const stub = { commands: { register: (def) => { stub._def = def } } }
@@ -631,4 +738,12 @@ test('/cortex models 子命令——enable/disable/未知词不误触 reset', as
   // refresh
   await stub._def.handler({ rawInput: 'models refresh' })
   assert.ok(calls.some((c) => c[0] === 'discover'), 'refresh 触发动态发现')
+  // 兜底模型子命令：on / <id> / off / show（未启用时列表首行明示"未启用"）
+  assert.ok((await stub._def.handler({ rawInput: 'models fallback on' })).text.includes('已启用'), 'fallback on 启用兜底')
+  await stub._def.handler({ rawInput: 'models fallback deepseek-v4-flash' })
+  assert.ok(calls.some((c) => c[0] === 'fallback' && c[1].modelId === 'deepseek-v4-flash' && c[1].enabled === true), 'fallback <id> 指定并启用')
+  assert.ok((await stub._def.handler({ rawInput: 'models fallback off' })).text.includes('已关闭'), 'fallback off 关闭')
+  assert.ok((await stub._def.handler({ rawInput: 'models fallback show' })).text.includes('兜底执行模型'))
+  const listed = await stub._def.handler({ rawInput: 'models' })
+  assert.ok(listed.text.includes('未启用'), '列表首行给出兜底状态（默认不启用）')
 })

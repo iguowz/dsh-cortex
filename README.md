@@ -29,10 +29,26 @@ The **supervisor** is the host primary model that drives the `cortex_*` tools (e
 | Budget control | engine built-in | 4 pools (10/70/10/10), STOP-1..4 (**STOP-2 from observed MQC — real ΔQ/ΔC, not hard-coded**), 90% high-cost lock, degraded mode |
 | Model evaluation | `cortex_evaluate` | 7-dim scoring per case; **per-model × task-type × capability × 7-dim profile** (`dims_profile`, EMA, persisted across restarts; also fed by production Gate2/`cortex_review` dims); **dynamic capabilities** (profile-thresholded caps auto-register into the catalog and union with static capabilities at routing); Rule-First deterministic correctness for structured `expected`; UI **one-click run**; **value score (Q×SR/Cost) + Pareto frontier**; **drift monitoring** (vs static baseline → automatic routing penalty) |
 | Model registry | `cortex_models` (`config/models.yaml`) | Static YAML + DSH `ctx.llm` dynamic discovery + enable/disable management; routing scores (ranking preview) |
-| Policy center | `cortex_policy` / `cortex_strategy_match` | Fingerprint similarity, versioned policies, skip-level tree suggestions |
-| KPI | `cortex_report` | Supervisor calls/task, **A-cost breakdown by call kind (start/decompose/review/…)** (aByKind), supervisor leverage, saving vs direct primary-model run (negative → orchestration warning), quality, policy reuse rate |
-| Web console | `/cortex ui` / 8788 | Trends / timeline / model registry / capability matrix (4 metrics + **7-dim rows**) / evaluation center (case library + results), i18n zh+en, light/dark theme, CNY/USD display, SSE live updates |
+| Policy center | `cortex_policy` / `cortex_strategy_match` | Fingerprint similarity, versioned policies, template families with metric-driven grayscale, skip-level tree suggestions |
+| **Organization mode (probes & governance)** | `cortex_start.organization_mode` / `cortex_probe` | **The organization mode is a task property** (`standard` / `department` / `auto` — auto decides by *difficulty* = max(complexity, scale, risk) against `organizationAutoThreshold` 0.75; an explicit declaration always wins). Department mode layers **8 built-in probes** (requirements/engineering/testing/security/compliance/release/operations/knowledge, append-only custom ones) with scope, tool ceiling, quality floor, budget share and **authority tiers P0–P4** (observe/advise/execute/decide/veto), **Rule-First fail-closed governance** (`pass/review/veto` → `blocked_by_veto` freezes the node **and its downstream**), a **hash-chained ledger** (`governance.jsonl`, verifiable), **event bus × probe subscriptions → deterministic to-dos** (`intents.jsonl`), **adversarial governance review**, **critical-op approval chain**, probe **budget hard quota**, priority dispatch and ROI ranking — all ledgered, all opt-in per task |
+| **Human-in-the-loop** | engine + `cortex_probe interactions` | When a rule says a human must answer (critical-op approval / veto confirmation / arbitration / human review / supervisor escalation / probe budget), the engine records the question + options + suggested action and, on unattended paths, **wakes the conversation** so the supervisor asks the user (deduped, batched, delivery recorded: `interactions.jsonl`); nothing is decided silently |
+| KPI | `cortex_report` | Supervisor calls/task, **A-cost breakdown by call kind (start/decompose/review/…)** (aByKind), supervisor leverage, saving vs direct primary-model run (negative → orchestration warning), quality, policy reuse rate, **node autonomy rate / S-tier cost share / voting & engine-compute stats / admission queue** |
+| Phase-3 control plane | `cortex_execute.control` / UI / CLI | **Admission queue** (global + per-task limits, round-robin so big tasks cannot starve small ones), **workflow control** (`pause` / `resume` / `terminate` / `isolate` a node's call chain — in-flight calls cancelled, no false failure statuses), **review protocols & prompt templates** (versioned, append-only, with a contract-gap self-check) |
+| Self-tuning | UI “Learn chain” / `/cortex` | Bounded parameter proposals derived from recorded evidence (KPI / queue / execution profiles / learning-chain samples), applied only on explicit click with a confidence threshold and a per-run cap, every change ledgered; routing-weight learning (`suggest`/`apply`/`rollback`), budget rebalancing ledger, evaluator-calibration samples, audit snapshots |
+| Web console | `/cortex ui` / 8788 | Trends / timeline / model registry / capability matrix (4 metrics + **7-dim rows**) / evaluation center / L0 tools / learning chain / departments, **i18n zh+en follows the DSH General-settings language** (the console reads and writes the same `locale` setting, the header button writes it back through the official settings service, every open console follows over SSE; a console without the settings service reads the document read-only and says so), light/dark theme, CNY/USD display, SSE live updates; **no global organization-mode indicator** (mode is a task property), department tasks badged per row |
 | Watchdog | `/cortex watchdog` / `/watchdog` | Cross-workspace timed task injection + goal-reached auto-iteration: **schedule** (`--at/--after/--every`, every ≥300s) injected via the official inbox channel (`agent.followup` — never writes session events), **goal-loop** (set goals; after an injected/executed task, the strong model objectively evaluates the conversation against the goals and re-injects improvement guidance until met (met+score **double gate**) or `maxRounds` reached), **task-list** (ordered task chain, each auto-advanced after the previous completes); **work windows** (global `ws window <HH:MM-HH:MM>`, cross-midnight/days supported), startAt/endAt, cross-workspace (`ws:`/`session:`/`workspaceId`/`workspacePath` targets); web console `/watchdog` + `/api/watchdog/*`; **consecutive eval failures terminalize to `failed`** (observable) |
+
+## Recent Changes
+
+A condensed log of the capabilities added after the initial release (full per-round evidence lives in `docs/开发任务清单.md`):
+
+- **Organization mode — department probes & governance** (`cortex_probe`, `cortex_start.organization_mode`): the mode is a **task property** (`standard` / `department` / `auto` = engine decides by **difficulty** = max(complexity, scale, risk), threshold `organizationAutoThreshold` 0.75; **an explicit declaration always wins**; domain/capability tags deliberately do **not** count as difficulty signals). Department mode adds 8 built-in probes (append-only custom), **authority tiers P0–P4**, **Rule-First fail-closed governance** (`pass/review/veto`, veto freezes the node **and its downstream**, cleared only by an explicit `lift`), a **hash-chained ledger** (`governance.jsonl`, `verify`-able), **event bus × subscriptions → deterministic to-dos**, **adversarial governance review**, a **critical-op approval chain** (veto-lift / P4 grant / enabling governance suspend until approved), a **probe budget hard quota**, priority dispatch and ROI ranking. Department mode is a **layer on top of standard mode** — it never introduces its own model pool, filter or routing criterion.
+- **Human-in-the-loop**: questions the rules say a human must answer (critical-op approval / veto confirmation / arbitration / human review / supervisor escalation / probe budget) are recorded with options + a suggested action, and on unattended paths the engine **wakes the conversation** so the supervisor asks the user — deduped, batched, delivery recorded; the console deliberately keeps no second to-do inbox (questions are asked in the conversation; data plane `/api/interactions` and `cortex_probe interactions` remain for scripts).
+- **Phase-3 control plane**: admission queue (global + per-task, round-robin), workflow control (`pause`/`resume`/`terminate`/per-node `isolate`), review protocols & prompt templates (versioned, append-only, contract-gap self-check), self-tuning proposals with guardrails + ledger, routing-weight learning, budget rebalancing and audit snapshots — all observable in the console's “Learn chain” tab and reachable from `/cortex control|tune|org|gate|protocols`.
+- **Console language follows DSH General settings**: `lib/locale.js` reads the host `locale` preference (settings service first, `settings.yaml` read-only fallback) and writes it back through the official settings service; the header button switches it, every open console follows over SSE (with a storage-event/heartbeat fallback so a missing host event can never silently strand the page), and the first paint already carries the language. The session “Tasks” panel registers **one `cortex` dictionary (zh+en)** and renders every label/status/button through it.
+- **Console simplification**: the global organization-mode switch **and** the “default mode” badge are gone (mode is per task; each task row still shows its own mode badge), the “needs your action” block is gone, and the remaining panels (probes / responsibility matrix / authority / ledger / dispatch / to-dos / ROI / learning chain / L0 / evaluation) are all business-worded with no raw JSON and no framework names.
+- **Quality & routing depth**: Gate3.5 red-team, per-dimension capability profiles (`dims_profile`, EMA) fed by evaluation *and* production Gate2/review, **drift monitoring** with automatic routing penalties, value score + Pareto frontier, static-baseline reset, effective price override (3-tier priority), L1/L2/L3 cache, deterministic statistics via `type:"compute"` engine nodes, and an **L0 deterministic tool library** that is generated and sandbox-verified at runtime.
+- **Maintainability pass**: shared numeric helpers (`lib/engine/util.js`) replace nine sets of duplicated implementations; the browser bundle's UI text lives in one dictionary (a regression test forbids hard-coded Chinese in the bundle); dead exports/CSS/scripts were removed with evidence.
 
 ## Install & Auto-Enable
 
@@ -70,15 +86,16 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 
 ## Operations & Commands
 
-### 1. Agent tools (13 — the supervisor calls them autonomously)
+### 1. Agent tools (14 — the supervisor calls them autonomously)
 
 | Tool | Purpose | Key parameters |
 |---|---|---|
-| `cortex_start` | Create a task (profile → fingerprint → strategy match → budget pool) | `goal`, `profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`, `input` |
+| `cortex_start` | Create a task (profile → fingerprint → strategy match → budget pool) | `goal`, `profile{task_type, domain, complexity, risk, quality_requirement, budget_limit, input_tokens?, expected_output_tokens?, latency_requirement_ms?, language?, capability?}`, `input`, **`organization_mode?` (standard\|department\|auto — per-task; explicit wins over auto; the reply carries `organizationMode{mode,source,reason,difficulty?}`)** |
 | `cortex_strategy_match` | Policy-center lookup (3-tier reuse verdict) | `profile` |
 | `cortex_decompose` | Split a parent node (safety limits / DAG / replace; **large-text split**: `children[].split {count?, by?}` auto-splits into N parallel shard executors + 1 aggregator) | `task_id`, `parent_id?`, `replace?`, `children[{goal, task_type, capability, output_schema, quality_target?, tool_allow?, depends_on?, type?, split?}]` |
 | `cortex_execute` | Route & execute (Gate0/1[/2], cache, accounting) | `task_id`, `node_id?`/`node_ids?`, `recursive?`, `mode?` (costFirst|balanced|qualityFirst), `multi_vote?`, `max_parallel?`, `force_models?`, `evaluate?` (none|gate2), `max_delegations?` |
 | `cortex_review` | Gate3 batch acceptance (decisions carry quality/self-check snapshots; **Gate3.5 red-team**) | `task_id`, `decisions[{node_id, status, reason_code?, missing_items?, next_action, recommended_depth?, confidence?}]`, `auto?`, `red_team?` |
+| `cortex_probe` | **Departments & governance** (probes / per-task mode / authority tiers / ledger / dispatch / ROI / to-dos & approvals / interactions / veto-lift / budget) | `action` (list\|show\|add\|enable\|disable\|policy\|assign\|mode\|authority\|authority-reset\|ledger\|verify\|dispatch\|roi\|intents\|intent-ack\|intent-resolve\|interactions\|interaction-ack\|interaction-resolve\|subscriptions\|approve\|veto\|lift), `task_id?`, `node_id?`, `probe_id?`, `mode?`, `policy?`, `reason?` |
 | `cortex_recover` | Recovery decision tree (retry/switch/upgrade re-run in-engine) | `task_id`, `node_id?` |
 | `cortex_policy` | Settle a policy from a successful task | `task_id`, `note?` |
 | `cortex_report` | KPI report (per task or global) | `task_id?` |
@@ -107,6 +124,10 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 | `/cortex routing [suggest\|show\|apply\|rollback]` | Route-weight learning: sample-driven weights suggestion (suggest), show current, one-click apply, rollback — automation driven by per-node routing samples + drift |
 | `/cortex budget` | Budget rebalancing: shared-pool balance + ledger (dynamic reclaim/re-distribution) |
 | `/cortex calibration` | Evaluator-calibration chain (historical contradictory samples across review vs self-check vs terminal state) |
+| `/cortex org [mode <standard\|department\|auto> [task]\|dispatch [task]\|roi [task]\|intents\|ledger [probe]]` | Departments & governance: per-task mode (or global default), priority dispatch, department ROI, to-dos/approvals, ledger view |
+| `/cortex gate <interactions\|approve\|veto\|lift\|protocols>` | Governance gate: pending human questions, approve a suspended critical op, explicit veto / lift, review protocols & prompt templates |
+| `/cortex control <status\|pause\|resume\|terminate\|isolate\|unisolate\|purge> [task] [node]` | Phase-3 workflow control (admission queue snapshot + per-task/per-node control), audit purge |
+| `/cortex tune [apply\|history]` | Self-tuning proposals (dry-run by default) / apply with guardrails / ledger |
 | `/cortex help` | Command usage |
 
 ### 3. Console REST (127.0.0.1:8788)
@@ -114,12 +135,24 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 ```
 GET  /api/overview · /api/timeline?hours=all|24|168 · /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
-     /api/evaluate/status · /api/task/<id> · /api/events (SSE live)
+     /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events (SSE live)
+     /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
+     /api/protocols[?task=<id>] · /api/tune · /api/budget · /api/routing
+     /api/kpi-snapshots · /api/lang · /api/watchdog/calibration
 POST /api/models/<id>            {enabled?: boolean, preferred?: boolean, reason?: string}   // reason = preference content (required on the page)
      /api/matrix/reset           (clear evaluation feedback)
      /api/eval-cases             {action: add|remove|save, ...}
      /api/capabilities           {name, description?}
      /api/evaluate               {models?, cases?, use_saved?} (real background run)
+     /api/tasks/<id>             (DELETE — remove a history task with its nodes/attempts)
+     /api/tasks/<id>/control     {action: pause|resume|terminate|isolate|unisolate}
+     /api/control/purge          {kinds?, reason?}        (audit-purge, itself ledgered)
+     /api/organization           {action: mode|assign|approve|intent-ack|intent-resolve|interaction-ack|interaction-resolve, ...} (whitelisted)
+     /api/interactions           {action: ack|resolve, id, note?}
+     /api/protocols              {protocol?|template?}   (versioned append-only writes)
+
+     /api/lang                   GET  → {value, writable, pushed, settingsFile}   (console language follows DSH General settings)
+                                 POST {lang} → writes the host `locale` setting through the official settings service
      /api/watchdog               {action: add-task|add-goal|pause|resume|remove|run|window-set|window-clear|ws-add, ...} (whitelisted)
 GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   (watchdog page, uses /api/events SSE)
 ```
@@ -187,8 +220,14 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 ## Development
 
 ```bash
-npm test                 # node --test (engine/service/ui/watchdog unit + smoke) — 292 tests
-node tools/verify-post-restart.mjs   # post-restart self-check (7 checks, incl. JSONL integrity + policy refs)
+npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 512 tests
+node scripts/mock-flow-scenario.mjs  # **mocked end-to-end scenario matrix** (success/failure/repair/recovery/governance/interaction/dept-vs-standard parity, 9/9, zero model calls)
+node scripts/org-scenario.mjs        # department probes & governance scenario matrix (incl. per-task organization mode, 17/17, zero model calls)
+node scripts/phase3-scenario.mjs     # phase-3 scenario matrix (queue/control/protocols/self-tune, 6/6, zero model calls)
+node scripts/verify-http-org.mjs     # governance REST end-to-end (incl. the interaction data plane and per-task mode, 40/40)
+node tools/verify-post-restart.mjs   # post-restart self-check (8 checks, incl. JSONL integrity + policy refs + the interaction channel)
+node tools/verify-live.mjs [baseUrl]  # **live-instance self-check** (35 checks, read-only, zero model calls): page markers (removed UI absent, new UI present) + org/interaction/task/control/protocol/self-tune/overview + routing-weights data plane & rendering + **console-language follow (/api/lang + first-paint marker)** + per-task mode fields
+node scripts/verify-server.mjs       # isolated console (defaults to a **temporary state dir**, removed on exit; pass CORTEX_VERIFY_STATE_DIR to inspect real data)
 node tools/smoke-ui.mjs              # UI script syntax + SSE + model toggle
 ```
 
@@ -198,16 +237,19 @@ node tools/smoke-ui.mjs              # UI script syntax + SSE + model toggle
 
 ```
 app-pkg/index.js   entry forwarder (rollout cache-bypass, same pattern as dsh-tssdp)
-lib/index.js       plugin entry (name/inject/Config/apply + lifecycle)
+app-pkg/client.js  browser client bundle (sidebar footer action + settings section + session 「Tasks」 tab)
+lib/index.js       plugin entry (name/inject/apply + lifecycle, language-follow bridge)
 lib/service.js     CortexService facade (high-level operations behind the tools)
-lib/tools.js       13 agent tools
+lib/tools.js       14 agent tools
 lib/cli.js         /cortex command group
-lib/ui-server.js   local web console (127.0.0.1:8788)
+lib/ui-server.js   local web console (127.0.0.1:8788) + watchdog page
+lib/locale.js      console language bridge (DSH General-settings locale; read via settings service or settings.yaml, write via the official settings service)
 lib/watchdog.js    cross-workspace scheduled task injection + goal-loop remediation
 lib/watchdog-cli.js /cortex watchdog command handlers
-lib/engine/*.js    pure engines (fingerprint/router/budget/quality/recovery/store/executor/kpi/granularity/compute/l0/weight-learn/calibration/peak/state-reset)
+lib/engine/*.js    pure engines (fingerprint/router/budget/quality/recovery/store/executor/kpi/granularity/compute/l0/weight-learn/calibration/peak/state-reset/probe/governance/protocols/interaction/queue/self-tune/task-view/bus/util)
 config/models.yaml model registry (overridable)
-test/              node --test suites
+test/              node --test suites (incl. mock-flow: full pipeline driven by a mock host)
+scripts/           scenario matrices + the shared mock host (mock-host.mjs used by tests and scripts)
 tools/             verification/dev scripts
 ```
 

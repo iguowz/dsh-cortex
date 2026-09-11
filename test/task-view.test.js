@@ -1,0 +1,436 @@
+/**
+ * 任务视图派生单测：RASCI / Eisenhower / MoSCoW / WSJF / 计时 / 结果摘要 / 任务展示状态。
+ */
+import test, { after } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { CortexService } from '../lib/service.js'
+import { createUiServer } from '../lib/ui-server.js'
+import {
+  rasciOf, eisenhowerOf, moscowOf, wsjfOf, nodeTiming, taskTiming,
+  displayTaskStatus, resultSummary, nodeView, inputSummary
+} from '../lib/engine/task-view.js'
+
+// 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
+// 否则每次运行都会在系统临时目录累积上百个 cortex-* 目录（实测累积数万个，纯垃圾）。
+const TMP_DIRS = []
+function mkTmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  TMP_DIRS.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* 清理失败不影响测试结论 */ }
+  }
+})
+process.on('exit', () => {
+  for (const dir of TMP_DIRS) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }) } catch { /* 退出兜底：失败即放弃 */ }
+  }
+})
+
+const task = { status: 'running', profile: { quality_requirement: 0.9, risk: 0.5 } }
+
+const att = (nodeId, createdAt, latencyMs = 10, cost = 0.001, extra = {}) => ({
+  id: `att-${nodeId}-${createdAt}`, taskId: 't1', nodeId, model: 'Qwen3.8-9B-GGUF', tier: 'L1',
+  role: 'B', status: 'complete', cost, latencyMs, createdAt: new Date(createdAt).toISOString(), ...extra
+})
+
+test('rasciOf：根节点=A；执行节点=R；评判=S；依赖=C', () => {
+  assert.deepEqual(rasciOf({ id: 'T0', depth: 0, type: 'planning' }, []), ['A'], '根规划节点仅 A')
+  assert.deepEqual(rasciOf({ id: 'T0.1', depth: 1, type: 'executor', finalModel: 'm1', depends_on: [] }, []), ['R'], '执行节点 R')
+  assert.deepEqual(
+    rasciOf({ id: 'T0.1', depth: 1, type: 'executor', finalModel: 'm1', depends_on: ['T0.2'] },
+      [att('T0.1', '2026-01-01T00:00:00Z', 10, 0.001, { stopReason: 'fix-agent' })]),
+    ['R', 'S', 'C'],
+    'fix-agent 尝试补 S，依赖补 C'
+  )
+})
+
+test('eisenhowerOf：四象限边界', () => {
+  const q1 = eisenhowerOf({ depth: 0, quality_requirement: 0.9, risk: 0.8, status: 'pending' }, task)
+  assert.equal(q1.quadrant, 1, '重要且紧急')
+  const q2 = eisenhowerOf({ depth: 0, quality_requirement: 0.9, risk: 0.2, status: 'pending' }, task)
+  assert.equal(q2.quadrant, 2, '重要不紧急')
+  const q3 = eisenhowerOf({ depth: 2, quality_requirement: 0.5, risk: 0.8, status: 'pending' }, task)
+  assert.equal(q3.quadrant, 3, '不重要紧急')
+  const q4 = eisenhowerOf({ depth: 2, quality_requirement: 0.5, risk: 0.2, status: 'pending' }, task)
+  assert.equal(q4.quadrant, 4, '不重要不紧急')
+  assert.equal(eisenhowerOf({ depth: 1, quality_requirement: 0.9, risk: 0.5, status: 'failed' }, task).urgent, true, 'failed 态紧急')
+})
+
+test('moscowOf：M/S/C/W 档位', () => {
+  assert.equal(moscowOf({ id: 'T0', depth: 0, quality_requirement: 0.9, risk: 0.5, status: 'pending', type: 'planning' }, task), 'M', '根目标 M')
+  assert.equal(moscowOf({ depth: 1, quality_requirement: 0.85, risk: 0.5, status: 'pending', type: 'executor' }, task), 'S', '质量 0.8-0.9 S')
+  assert.equal(moscowOf({ depth: 1, quality_requirement: 0.7, risk: 0.2, status: 'pending', type: 'executor' }, task), 'C', '低风险叶子 C')
+  assert.equal(moscowOf({ depth: 1, type: 'planning', status: 'decomposed' }, task), 'W', '容器/被替换 W')
+  assert.equal(moscowOf({ depth: 1, type: 'executor', status: 'replaced' }, task), 'W', 'replaced W')
+})
+
+test('wsjfOf：零成本下界防除零 + 有界映射', () => {
+  const free = wsjfOf({ id: 'T0.1', depth: 1, qualityScore: 0.9, risk: 0.5, status: 'pending' }, [], task)
+  assert.ok(Number.isFinite(free.wsjf), '零成本不产生 Infinity')
+  assert.ok(free.score >= 0 && free.score <= 100, 'score 有界 [0,100]')
+  const costly = wsjfOf({ id: 'T0.1', depth: 1, qualityScore: 0.9, risk: 0.5, status: 'pending' }, [att('T0.1', '2026-01-01T00:00:00Z', 10, 10)], task)
+  assert.ok(costly.wsjf < free.wsjf, '成本高 → WSJF 低')
+})
+
+test('nodeTiming：由 attempts 反推 startedAt≈createdAt−latencyMs', () => {
+  const n = { id: 'T0.1', createdAt: '2026-01-01T00:00:00Z' }
+  const empty = nodeTiming(n, [])
+  assert.equal(empty.durationMs, null, '无 attempt 无时长')
+  assert.equal(empty.point, '2026-01-01T00:00:00.000Z', '无 attempt 用节点 createdAt 点标记')
+  const t = nodeTiming(n, [att('T0.1', '2026-01-01T00:00:10Z', 5000)])
+  assert.equal(t.finishedAt, '2026-01-01T00:00:10.000Z', '结束=完成记录时刻')
+  assert.equal(new Date(t.startedAt).getTime(), Date.parse('2026-01-01T00:00:10Z') - 5000, '开始=完成−latencyMs')
+  assert.equal(t.durationMs, 5000, '时长=latencyMs（单 attempt）')
+})
+
+test('taskTiming：创建→最晚 attempt 完成', () => {
+  const tk = { createdAt: '2026-01-01T00:00:00Z' }
+  const t = taskTiming(tk, [att('T0.1', '2026-01-01T00:00:05Z')])
+  assert.equal(t.finishedAt, '2026-01-01T00:00:05.000Z')
+  assert.equal(t.durationMs, 5000)
+  assert.equal(taskTiming({ createdAt: '2026-01-01T00:00:00Z' }, []).finishedAt, null, '无 attempt 未终态')
+})
+
+test('displayTaskStatus：running 任务按节点实际映射', () => {
+  assert.equal(displayTaskStatus({ status: 'succeeded' }, []), 'succeeded', '显式终态透传')
+  assert.equal(displayTaskStatus({ status: 'running' }, [{ type: 'planning' }]), 'running', '无叶子仍 running')
+  assert.equal(displayTaskStatus({ status: 'running' }, [{ type: 'executor', status: 'accepted' }]), 'review', '叶子全完成→review')
+  assert.equal(displayTaskStatus({ status: 'running' }, [{ type: 'executor', status: 'failed' }]), 'failed', '叶子失败→failed')
+  assert.equal(displayTaskStatus({ status: 'running' }, [{ type: 'executor', status: 'running' }]), 'running', '未终态叶子→running')
+})
+
+test('resultSummary：字符串截断 / 对象 JSON 摘要 / 产物计数', () => {
+  assert.equal(resultSummary({ resultValue: 'ok' }), 'ok')
+  assert.equal(resultSummary({ resultValue: 'x'.repeat(500) }).endsWith('…'), true, '超长截断')
+  assert.equal(resultSummary({ resultValue: { a: 1 } }), '{"a":1}', '对象 JSON 化')
+  assert.equal(resultSummary({ resultValue: null, artifacts: [{}, {}] }), '产物×2', '无值回退产物计数')
+  assert.equal(resultSummary({ resultValue: null }), null, '全空返回 null')
+})
+
+test('nodeView：完整投影字段齐全且不抛错（空任务容错）', () => {
+  const v = nodeView({ id: 'T0.1', path: 'T0.1', depth: 1, type: 'executor', goal: 'g', capabilities: ['general'], status: 'complete', finalModel: 'm1', quality_requirement: 0.9 }, [], task)
+  assert.equal(v.id, 'T0.1')
+  assert.deepEqual(v.rasci, ['R'])
+  assert.equal(v.eisenhower.quadrant, 2)
+  assert.equal(v.moscow, 'M')
+  assert.ok(Number.isFinite(v.wsjf.wsjf))
+  assert.equal(v.cost, 0)
+  assert.equal(v.result, null)
+})
+
+test('nodeView：评分/置信度——无 Gate2 结果不得误算成 0 分', () => {
+  // 回归：Number.isFinite(Number(null))===true → 旧实现把"没有 gate"算成 0 分（T0 显示 评分 0.00）
+  const noGate = nodeView({ id: 'T0', path: 'T0', depth: 0, type: 'planning', goal: 'g', status: 'decomposed' }, [], task)
+  assert.equal(noGate.score, null, '无质量分且无 Gate2 → score 为 null（不是 0）')
+  assert.equal(noGate.confidence, null, '无自检 → confidence 为 null')
+  assert.equal(noGate.scoreMeasured, false, '无实测分')
+  // 有 Gate2 综合分 → 作为回退评分
+  const att = { id: 'a1', taskId: 't1', nodeId: 'T0', model: 'm', status: 'complete', cost: 0.001, latencyMs: 5, createdAt: '2026-01-01T00:00:00Z', gate: { overall: 0.83 }, selfCheck: { confidence: 0.7 } }
+  const withGate = nodeView({ id: 'T0', path: 'T0', depth: 0, type: 'executor', goal: 'g', status: 'complete' }, [att], task)
+  assert.equal(withGate.score, 0.83, 'Gate2 综合分作为评分回退')
+  assert.equal(withGate.confidence, 0.7, '自检置信度')
+  // 显式 0 分（实测真值）应保留
+  const zero = nodeView({ id: 'T0', path: 'T0', depth: 0, type: 'executor', goal: 'g', status: 'failed', quality: 0 }, [], task)
+  assert.equal(zero.score, 0, '实测 0 分保留（区分"未评定"）')
+  assert.equal(zero.scoreMeasured, true, '实测 0 分标记 measured')
+})
+
+test('nodeView：token 消耗按 attempts usage 汇总', () => {
+  const a1 = { id: 'a1', taskId: 't1', nodeId: 'T0', model: 'm', status: 'complete', cost: 0.001, latencyMs: 5, createdAt: '2026-01-01T00:00:00Z', usage: { input: 1000, output: 200, cached: 300 } }
+  const a2 = { id: 'a2', taskId: 't1', nodeId: 'T0', model: 'm', status: 'complete', cost: 0.002, latencyMs: 5, createdAt: '2026-01-01T00:00:01Z', usage: { input: 500, output: 100, cached: 0 } }
+  const v = nodeView({ id: 'T0', path: 'T0', depth: 0, type: 'executor', goal: 'g', status: 'complete' }, [a1, a2], task)
+  assert.deepEqual(v.tokens, { input: 1500, output: 300, cached: 300 }, 'token 逐 attempt 汇总')
+})
+
+test('inputSummary：任务背景素材（字符串/对象截断，空值返回 null）', () => {
+  assert.equal(inputSummary(null), null)
+  assert.equal(inputSummary(''), null)
+  assert.equal(inputSummary({}), null)
+  assert.equal(inputSummary([]), null)
+  assert.equal(inputSummary('合同文本'), '合同文本')
+  assert.equal(inputSummary({ a: 1 }), '{"a":1}')
+  assert.equal(inputSummary('x'.repeat(500)).endsWith('…'), true, '超长截断')
+  assert.equal(inputSummary('y'.repeat(50), 10), 'y'.repeat(10) + '…', 'cut 可配')
+})
+
+// ─────────────────────── /api/tasks 集成（会话过滤 + summary + CORS）───────────────────────
+
+function httpGetJson(port, p, headers = {}) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: p, headers }, (res) => {
+      let b = ''
+      res.on('data', (c) => { b += c })
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(b) }) } catch (e) { reject(e) }
+      })
+    }).on('error', reject)
+  })
+}
+
+test('api: /api/tasks 会话过滤 + summary + 节点投影 + CORS', async () => {
+  const dir = mkTmpDir('cortex-tasks-')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: dir, modelsFile: null })
+  // 直接落库两个会话各一任务（会话 1 带一个已完成的执行叶子，会话 2 仅根）
+  svc.store.append('tasks', { id: 'task-view-1', status: 'running', goal: '任务A', profile: { task_type: 'general', domain: 'd', quality_requirement: 0.85, risk: 0.3 }, strategy_source: 'fresh_plan', quality: null, createdAt: '2026-01-01T00:00:00Z', sessionId: 'sess-1', rootNodeId: 'T0' })
+  svc.store.append('nodes', { id: 'T0', taskId: 'task-view-1', parentId: null, path: 'T0', depth: 0, goal: '任务A', taskType: 'general', capabilities: ['general'], type: 'planning', status: 'decomposed', quality_requirement: 0.85, risk: 0.3 })
+  svc.store.append('nodes', { id: 'T0.1', taskId: 'task-view-1', parentId: 'T0', path: 'T0.1', depth: 1, goal: '子任务A', taskType: 'general', capabilities: ['general'], type: 'executor', status: 'complete', finalModel: 'Qwen3.8-9B-GGUF', resultValue: 'done', quality: 0.9, quality_requirement: 0.85, risk: 0.3 })
+  svc.store.append('attempts', { id: 'a1', taskId: 'task-view-1', nodeId: 'T0.1', model: 'Qwen3.8-9B-GGUF', tier: 'L1', role: 'B', status: 'complete', cost: 0.001, latencyMs: 100, createdAt: '2026-01-01T00:00:05Z' })
+  svc.store.append('usage', { id: 'u1', taskId: 'task-view-1', model: 'Qwen3.8-9B-GGUF', role: 'B', cost: 0.001, createdAt: '2026-01-01T00:00:05Z' })
+  svc.store.append('tasks', { id: 'task-view-2', status: 'running', goal: '任务B', profile: { task_type: 'general', quality_requirement: 0.8, risk: 0.2 }, strategy_source: 'fresh_plan', quality: null, createdAt: '2026-01-02T00:00:00Z', sessionId: 'sess-2', rootNodeId: 'T0' })
+  svc.store.append('nodes', { id: 'T0', taskId: 'task-view-2', parentId: null, path: 'T0', depth: 0, goal: '任务B', taskType: 'general', capabilities: ['general'], type: 'planning', status: 'planning', quality_requirement: 0.8, risk: 0.2 })
+
+  const ui = createUiServer(svc, { port: 8801 })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  try {
+    const all = await httpGetJson(8801, '/api/tasks')
+    assert.equal(all.status, 200)
+    assert.equal(all.body.summary.total, 2, '无过滤返回全部任务')
+    assert.equal(all.body.summary.byStatus.review, 1, '任务A 叶子完成 → review')
+    assert.equal(all.body.summary.byStatus.running, 1, '任务B 无叶子 → running')
+    assert.ok(all.body.summary.modelsUsed.includes('Qwen3.8-9B-GGUF'), 'summary 汇总涉及模型')
+
+    const s1 = await httpGetJson(8801, '/api/tasks?session=sess-1')
+    assert.equal(s1.body.summary.total, 1, '会话过滤生效')
+    assert.equal(s1.body.tasks[0].id, 'task-view-1')
+    const leaf = s1.body.tasks[0].nodes.find((n) => n.id === 'T0.1')
+    assert.ok(leaf, '含叶子节点投影')
+    assert.equal(leaf.model, 'Qwen3.8-9B-GGUF', '节点模型')
+    assert.equal(leaf.result, 'done', '节点成果')
+    assert.ok(Array.isArray(leaf.rasci) && leaf.rasci.includes('R'), 'RASCI 含 R')
+    assert.ok(['M', 'S', 'C', 'W'].includes(leaf.moscow), 'MoSCoW 合法')
+    assert.ok(leaf.eisenhower.quadrant >= 1 && leaf.eisenhower.quadrant <= 4, 'Eisenhower 象限合法')
+    assert.ok(Number.isFinite(leaf.wsjf.wsjf), 'WSJF 数值')
+
+    const none = await httpGetJson(8801, '/api/tasks?session=no-such')
+    assert.equal(none.body.summary.total, 0, '无匹配会话 → 空')
+
+    const limited = await httpGetJson(8801, '/api/tasks?limit=1')
+    assert.equal(limited.body.tasks.length, 1, 'limit 截断')
+
+    // CORS：回环 origin 回显；非回环 origin 不回显
+    const okCors = await httpGetJson(8801, '/api/tasks', { Origin: 'http://127.0.0.1:3080' })
+    assert.equal(okCors.headers['access-control-allow-origin'], 'http://127.0.0.1:3080', '回环 origin 回显')
+    const evilCors = await httpGetJson(8801, '/api/tasks', { Origin: 'http://evil.example' })
+    assert.equal(evilCors.headers['access-control-allow-origin'], undefined, '非回环 origin 不回显')
+  } finally {
+    ui.stop()
+  }
+})
+
+/** 带 method/headers 的请求（DELETE 用）。 */
+function httpReq(port, p, method, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
+      let b = ''
+      res.on('data', (c) => { b += c })
+      res.on('end', () => { try { resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(b) }) } catch { resolve({ status: res.statusCode, headers: res.headers, body: null }) } })
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+/** POST JSON（组织模式开关/探针动作）。 */
+function httpPostJson(port, p, payload, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload)
+    const req = http.request({
+      host: '127.0.0.1', port, path: p, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...headers }
+    }, (res) => {
+      let b = ''
+      res.on('data', (c) => { b += c })
+      res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(b) }) } catch { resolve({ status: res.statusCode, body: null }) } })
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
+
+// ─────────────── 部门探针与治理（需求 4.15）：节点投影 + /api/organization + /api/tasks 模式字段 ───────────────
+
+test('部门模式：节点投影带探针/授权/治理/派遣序号，标准模式全部为 null（界面零变化）', async () => {
+  const dir = mkTmpDir('cortex-orgview-')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: dir, modelsFile: null })
+  const { nodeView, governanceViewOf } = await import('../lib/engine/task-view.js')
+  const task = { id: 't1', status: 'running', profile: { task_type: 'general', quality_requirement: 0.9, risk: 0.3 } }
+  const base = { id: 'T0.1', path: 'T0.1', depth: 1, parentId: 'T0', type: 'executor', goal: 'g', taskType: 'general', status: 'complete', quality_requirement: 0.9, risk: 0.3 }
+  const std = nodeView(base, [], task)
+  assert.equal(std.probe, null, '标准模式无探针')
+  assert.equal(std.authority, null)
+  assert.equal(std.authorityLabel, '')
+  assert.equal(std.governance, null)
+  assert.equal(std.priorityRank, null)
+  const dept = nodeView({ ...base, probe: 'security', authority: 'P4', priorityRank: 2, governance: { verdict: 'veto', reasons: [{ code: 'safety-hard-fail', detail: '安全维度 0.1 < 0.5' }], at: '2026-01-01T00:00:00Z', by: 'engine' } }, [], task)
+  assert.equal(dept.probe, 'security')
+  assert.equal(dept.authority, 'P4')
+  assert.equal(dept.authorityLabel, '否决')
+  assert.equal(dept.priorityRank, 2)
+  assert.equal(dept.governance.verdict, 'veto')
+  assert.equal(dept.governance.label, '已否决', '界面用业务措辞（不出现内部码）')
+  assert.match(dept.governance.detail, /安全维度/)
+  assert.equal(dept.governance.blocked, true)
+  // 复核态投影：多条依据只给首条 + 计数
+  const review = governanceViewOf({ verdict: 'review', reasons: [{ detail: '缺少必查证据：findings' }, { detail: 'x' }] })
+  assert.equal(review.label, '待人工确认')
+  assert.match(review.detail, /缺少必查证据/)
+  assert.match(review.detail, /另 1 项/)
+  assert.equal(governanceViewOf(null), null)
+  assert.equal(governanceViewOf({ reasons: [] }).label, '', '无结论码 → 不编造标签')
+})
+
+test('api: /api/organization GET/POST（任务级模式/全局默认/白名单/400）+ /api/tasks 模式字段', async () => {
+  const dir = mkTmpDir('cortex-orgapi-')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: dir, modelsFile: null })
+  svc.store.append('tasks', { id: 't-org', status: 'running', goal: '组织视图任务', profile: { task_type: 'test_plan', domain: 'testing', quality_requirement: 0.9, risk: 0.3 }, createdAt: '2026-01-01T00:00:00Z', sessionId: 's1', rootNodeId: 'T0' })
+  svc.store.append('nodes', { id: 'T0', taskId: 't-org', parentId: null, path: 'T0', depth: 0, goal: 'g', taskType: 'test_plan', capabilities: ['evaluation'], type: 'planning', status: 'decomposed', quality_requirement: 0.9, risk: 0.3 })
+  svc.store.append('nodes', { id: 'T0.1', taskId: 't-org', parentId: 'T0', path: 'T0.1', depth: 1, goal: '用例', taskType: 'test_case', capabilities: ['evaluation'], type: 'executor', status: 'pending', quality_requirement: 0.9, risk: 0.3 })
+
+  const ui = createUiServer(svc, { port: 8803 })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  try {
+    // 默认 standard：组织视图仍可读（探针目录），该任务无归属
+    const before = await httpGetJson(8803, '/api/organization')
+    assert.equal(before.status, 200)
+    assert.equal(before.body.mode, 'standard')
+    assert.equal(before.body.probeCount, 8)
+    const tasksStd = await httpGetJson(8803, '/api/tasks')
+    assert.equal(tasksStd.body.mode, 'standard')
+    // 探针名表**常备**（任务级模式：默认 standard 时也可能有任务用了部门，面板要能渲染它们的泳道）
+    assert.ok(tasksStd.body.probes.length >= 8, '探针名表常备（任务级模式需要）')
+    assert.equal(tasksStd.body.tasks[0].organization, null)
+    assert.equal(tasksStd.body.tasks[0].organizationMode, 'standard', '任务级模式随任务下发')
+    assert.equal(tasksStd.body.pending, null, '纯 standard 会话不下发待办')
+    // 任务级模式改判（带 task_id）：只改该任务，全局默认不变；未归属节点补齐归属
+    const onTask = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department', task_id: 't-org' })
+    assert.equal(onTask.status, 200)
+    assert.equal(onTask.body.mode, 'department')
+    assert.equal(onTask.body.taskId, 't-org', '任务级改判回执带任务 id')
+    assert.equal(svc.organizationMode(), 'standard', '全局默认不受影响（任务属性语义）')
+    assert.equal(svc.organizationModeOf('t-org'), 'department')
+    assert.equal(svc.store.getNode('t-org', 'T0.1').probe, 'testing', '改判即对未归属节点补齐归属')
+    const dept = await httpGetJson(8803, '/api/organization?dispatch=t-org')
+    assert.equal(dept.body.mode, 'department', '带 task 的组织视图按该任务模式渲染')
+    assert.equal(dept.body.probes.length, 8)
+    assert.ok(dept.body.matrix.length === 12)
+    assert.ok(dept.body.chain.ok === true)
+    assert.ok(dept.body.dispatch, '任务派遣排序随组织视图下发')
+    assert.equal(dept.body.dispatch.order.length, 1)
+    assert.equal(dept.body.dispatch.order[0].nodeId, 'T0.1')
+    const tasksDept = await httpGetJson(8803, '/api/tasks')
+    assert.equal(tasksDept.body.mode, 'department', '会话内含部门任务 → 面板按部门渲染')
+    assert.equal(tasksDept.body.tasks[0].organizationMode, 'department')
+    assert.ok(tasksDept.body.probes.some((p) => p.id === 'testing'), '部门任务下发探针名表')
+    // 归属写入后 /api/tasks 节点带 probe/authority（聚合缓存 1.5s 防抖，等窗口后断言 HTTP 面）
+    await new Promise((r) => setTimeout(r, 1600))
+    const tasks2 = await httpGetJson(8803, '/api/tasks')
+    const lane = tasks2.body.tasks[0].nodes.find((n) => n.id === 'T0.1')
+    assert.equal(lane.probe, 'testing', '节点按管辖范围归属测试探针')
+    assert.equal(lane.authority, 'P2')
+    assert.equal(lane.authorityLabel, '执行')
+    assert.ok(Number.isFinite(lane.priorityRank), '部门模式下回填派遣序号')
+    // 白名单：非法 action → 400；缺参 → 400；非法模式 → 400
+    const bad = await httpPostJson(8803, '/api/organization', { action: 'boom' })
+    assert.equal(bad.status, 400)
+    assert.match(bad.body.error, /非法 action/)
+    const noProbe = await httpPostJson(8803, '/api/organization', { action: 'probe-enable' })
+    assert.equal(noProbe.status, 400)
+    assert.equal(noProbe.body.ok, false)
+    const badMode = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'nope', task_id: 't-org' })
+    assert.equal(badMode.status, 400)
+    assert.match(badMode.body.error, /非法 mode/)
+    // 任务切回 standard（可回退，且只影响该任务）
+    const off = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'standard', task_id: 't-org' })
+    assert.equal(off.body.mode, 'standard')
+    assert.equal(svc.organizationModeOf('t-org'), 'standard')
+    // 不带 task_id = 改全局默认（供运维/脚本；控制台已无按钮）
+    const global = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department' })
+    assert.equal(global.body.scope, 'default')
+    assert.equal(svc.organizationMode(), 'department')
+    await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'standard' })
+  } finally {
+    ui.stop()
+  }
+})
+
+test('api: DELETE /api/tasks/<id> 删除历史任务（回环写放行 / 非回环拒绝）', async () => {
+  const dir = mkTmpDir('cortex-del-')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: dir, modelsFile: null })
+  svc.store.append('tasks', { id: 't-del', status: 'succeeded', goal: 'g', profile: { task_type: 'general', quality_requirement: 0.9, risk: 0.2 }, createdAt: '2026-01-01T00:00:00Z', sessionId: 's1', quality: 0.9 })
+  svc.store.append('nodes', { id: 'T0', taskId: 't-del', parentId: null, path: 'T0', depth: 0, type: 'executor', status: 'accepted', goal: 'g', quality_requirement: 0.9, risk: 0.2 })
+  svc.store.append('attempts', { id: 'a1', taskId: 't-del', nodeId: 'T0', model: 'm', status: 'complete', cost: 0.001, latencyMs: 5 })
+  svc.store.append('usage', { id: 'u1', taskId: 't-del', model: 'm', role: 'B', cost: 0.001 })
+  svc.store.append('tasks', { id: 't-keep', status: 'running', goal: 'keep', profile: { task_type: 'general' }, createdAt: '2026-01-02T00:00:00Z' })
+
+  const ui = createUiServer(svc, { port: 8802 })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  try {
+    const before = await httpGetJson(8802, '/api/tasks')
+    assert.equal(before.body.tasks.length, 2, '前置：两个任务')
+
+    // 非回环 origin → 写操作拒绝（CSRF 边界）
+    const forbidden = await httpReq(8802, '/api/tasks/t-del', 'DELETE', { Origin: 'http://evil.example' })
+    assert.equal(forbidden.status, 403, '非回环 origin 拒绝写操作')
+
+    // 回环其它端口（Harness 会话面板场景）→ 放行
+    const ok = await httpReq(8802, '/api/tasks/t-del', 'DELETE', { Origin: 'http://127.0.0.1:3080' })
+    assert.equal(ok.status, 200, '回环 origin 放行写操作')
+    assert.equal(ok.body.ok, true)
+    assert.equal(ok.body.removed.tasks, 1)
+    assert.equal(ok.body.removed.nodes, 1)
+    assert.equal(ok.body.removed.attempts, 1)
+    assert.equal(ok.body.removed.usage, 1)
+
+    const after = await httpGetJson(8802, '/api/tasks')
+    assert.equal(after.body.tasks.length, 1, '目标任务已从列表移除')
+    assert.equal(after.body.tasks[0].id, 't-keep', '其它任务保留')
+    assert.equal(svc.store.query('nodes', (r) => r.taskId === 't-del').length, 0, '节点已清除')
+    assert.equal(svc.store.query('usage', (r) => r.taskId === 't-del').length, 0, '用量已清除')
+
+    // 重复删除 → 404
+    const again = await httpReq(8802, '/api/tasks/t-del', 'DELETE', {})
+    assert.equal(again.status, 404, '已删除任务再删报 404')
+  } finally {
+    ui.stop()
+  }
+})
+
+
+
+test('task-view: 评分标量化（7 维对象→标量、空对象→null、非有限→null）', async () => {
+  const { scoreScalarOf, nodeView, resultViewOf } = await import('../lib/engine/task-view.js')
+  assert.equal(scoreScalarOf(0.92), 0.92)
+  assert.equal(scoreScalarOf('0.8'), 0.8)
+  assert.equal(scoreScalarOf({ overall: 0.75, hardFails: [], pass: true }), 0.75)
+  const dims = { correctness: 1, completeness: 1, instruction_following: 1, consistency: 1, groundedness: 1, format_validity: 1, safety: 1 }
+  assert.equal(scoreScalarOf(dims), 1, '7 维 dims → 加权聚合标量（此前直接透出对象 → 前端 NaN）')
+  assert.equal(scoreScalarOf({}), null, '空对象无质量证据 → null（不聚合出 0 分冒充实测）')
+  assert.equal(scoreScalarOf(NaN), null)
+  assert.equal(scoreScalarOf(null), null)
+  // nodeView：7 维质量对象 → score 为有限数值
+  const v = nodeView({ id: 'T0.1', taskId: 't', path: 'T0.1', depth: 1, type: 'executor', status: 'complete', goal: 'g', quality: dims, resultValue: { records: [{ id: 1 }] } }, [], { id: 't', profile: {} })
+  assert.equal(typeof v.score, 'number')
+  assert.equal(v.score, 1)
+  assert.equal(v.scoreMeasured, true)
+  // 可读产出：对象 → 键值对（剥离 _selfcheck/空白键），长数组 → 条数摘要
+  const rv = resultViewOf({ records: Array.from({ length: 24 }, (_, i) => ({ id: i + 1, category: '无法登录' })), artifacts: [], _selfcheck: { confidence: 1 } })
+  assert.deepEqual(rv.pairs.map((x) => x.k), ['records'], '_selfcheck 与空值键（artifacts 空）不进入展示')
+  assert.equal(rv.pairs[0].v, '24 项')
+  assert.deepEqual(resultViewOf({ a: 1, b: [], c: null }).pairs.map((x) => x.k), ['a'], '存在非空键时空值键略去')
+  assert.deepEqual(resultViewOf({ artifacts: [] }).pairs.map((x) => x.k), ['artifacts'], '整份结果皆空 → 保留键位（诚实反映无产出）')
+  assert.deepEqual(resultViewOf([1, 2, 3]).text, '共 3 项 · 1')
+  assert.equal(resultViewOf('一段结论').text, '一段结论')
+  assert.equal(resultViewOf({ _selfcheck: {} }).text, '—')
+  assert.equal(resultViewOf(null), null)
+  assert.ok(v.resultView, '节点视图带可读产出（服务端生成）')
+})
