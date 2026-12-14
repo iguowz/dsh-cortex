@@ -11,17 +11,19 @@ import path from 'node:path'
 import { buildFingerprint, fingerprintSimilarity, classifyReuse, jaccard, templateScoreOf, policyFamilies } from '../lib/engine/fingerprint.js'
 import { routeNodes, predictQuality, estimateCost, ROUTING_MODES, DEFAULT_MQC_THRESHOLD, driftOf, tierRank } from '../lib/engine/router.js'
 import { createBudget, spend, usedTotal, remaining, isDegraded, highCostLocked, checkStop, DEFAULT_SPLIT, DEFAULT_S_TIER_QUOTA, sTierUsageOf, sTierNodeCalls, sTierCheck, isSTier, availableOf, transfer, reclaim } from '../lib/engine/budget.js'
-import { gate0Check, scoreQuality, agreement, classifyAgreement, toStructuredSchema, extractSelfCheck, HARD_THRESHOLDS, selfCheckQuality, asQualityScore, normalizeDimScores, agreeWithExpected, fuseCorrectness, accumulateDimProfile, QUALITY_DIMS } from '../lib/engine/quality.js'
+import { gate0Check, scoreQuality, scoreScalarOf, agreement, classifyAgreement, toStructuredSchema, extractSelfCheck, HARD_THRESHOLDS, selfCheckQuality, asQualityScore, normalizeDimScores, agreeWithExpected, fuseCorrectness, accumulateDimProfile, QUALITY_DIMS } from '../lib/engine/quality.js'
 import { decideRecovery, learnFromFailure, FAILURE_TYPES, RECOVERY_ACTIONS, bestPattern, nextTier } from '../lib/engine/recovery.js'
 import { assessGranularity, estimateDirectCost, estimateSplitCost, CHILD_PROMPT_OVERHEAD } from '../lib/engine/granularity.js'
 import { JsonlStore, newId } from '../lib/engine/store.js'
 import { A_TOOL_KINDS } from '../lib/engine/kpi.js'
 // tools 的 jsonSafe（清洗器）与 l0 的 jsonSafe（布尔校验器）同名——别名区分
 import { jsonSafe as toolJsonSafe } from '../lib/tools.js'
-import { buildExecutorPrompt, computeCost, collectUsage, hashOf, cacheKey, toObjectSchema, withGate1SelfCheck, withArtifactsSchema, executionModeOf, parseJsonText, runChatCompletion, normalizeBySchema, stripUndeclared, executorAllowList, executorDenyList, HIGH_RISK_EXECUTOR_TOOLS, executeNode, cacheResult, semanticSimilarity, normalizeSemanticText, semanticCacheHit, cacheFresh, detectMedia, inspectArtifact, checkArtifacts, materializeBase64Images, modelAcceptsImage } from '../lib/engine/executor.js'
+import { buildExecutorPrompt, computeCost, collectUsage, hashOf, cacheKey, toObjectSchema, withGate1SelfCheck, withArtifactsSchema, executionModeOf, parseJsonText, runChatCompletion, normalizeBySchema, stripUndeclared, executorAllowList, executorDenyList, HIGH_RISK_EXECUTOR_TOOLS, executeNode, cacheResult, semanticSimilarity, normalizeSemanticText, semanticCacheHit, cacheFresh, detectMedia, inspectArtifact, checkArtifacts, materializeBase64Images, modelAcceptsImage, waitContinuableOutput } from '../lib/engine/executor.js'
 import { taskKpi, globalKpi as gk, aByKindOf } from '../lib/engine/kpi.js'
 import { computeStats, canonicalRecord, mergeRecords, recordsAgree, inferComputeSpec, schemaKeyToOp, statisticsNode, wordsFromRecords, statKeyNorm, statsKeyFor, engineOpsOf, ALL_OPS } from '../lib/engine/compute.js'
 import { compileL0, runL0, validateL0Candidate, matchL0, slugOf, termsOf, unwrapFence, l0Summary, jsonSafe } from '../lib/engine/l0.js'
+import { releaseContinuable } from '../lib/engine/subagent-bridge.js'
+import { createAdmissionQueue } from '../lib/engine/queue.js'
 
 // 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
 // 否则每次运行都会在系统临时目录累积上百个 cortex-* 目录（实测累积数万个，纯垃圾）。
@@ -620,7 +622,8 @@ test('executor: 成本与 usage 采集', () => {
     { type: 'turn/start', data: {} },
     { type: 'assistant/message', data: {} }
   ])
-  assert.deepEqual(usage, { input: 100, output: 50, cached: 15 })
+  // DSH TokenUsage 的 inputTokens=100 是未缓存输入，cacheRead 10 + cacheWrite 5 单列 → Cortex 计费 input=100+15
+  assert.deepEqual(usage, { input: 115, output: 50, cached: 15 })
 })
 
 test('executor: 缓存 key/哈希/对象 schema 投影与 Gate1 自检自动并入', () => {
@@ -776,7 +779,8 @@ test('executor: runChatCompletion 单轮生成（mock llm stream + usage 聚合 
   const ok = await runChatCompletion(ctx, { provider: 'p', model: 'm', maxOutputTokens: 512 }, 'prompt', new AbortController().signal)
   assert.ok(ok.ok)
   assert.equal(ok.output.result, 'negative')
-  assert.deepEqual(ok.usage, { input: 120, output: 40, cached: 15 })
+  // inputTokens=120 未缓存 + 缓存读 10/写 5 → 计费 input=135
+  assert.deepEqual(ok.usage, { input: 135, output: 40, cached: 15 })
   // 首轮非法 JSON（无大括号）→ 修正提示重试一次成功（第二次调用收到重试提示）
   let call = 0
   ctx = makeLlmCtx(async function* () {
@@ -1174,7 +1178,8 @@ test('executor: agent 分支 v2——自解析 output 文本 JSON（不依赖宿
   const schema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string' }, _selfcheck: { type: 'object', additionalProperties: false, properties: { completed: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } }, confidence: { type: 'number' }, evidence: { type: 'string' } }, required: ['completed', 'missing', 'confidence', 'evidence'] } }, required: ['result', '_selfcheck'] }
   const output = [{ type: 'text', text: '{"result":"ok","_selfcheck":{"completed":["x"],"missing":[],"confidence":0.9,"evidence":"e"}}' }]
   let capturedOpts = null
-  const subagents = { start: async (kind, opts) => { capturedOpts = opts; return { result: Promise.resolve({ stopReason: 'completed', output }), dispose: async () => {}, localAgent: { session: { events: [] } }, id: 'm' } } }
+  // 0.2.x 接缝：start('spawn', spec) → startActivation({provider,label,request,signal,delivery})
+  const subagents = { startActivation: async (spec) => { capturedOpts = spec; return { childId: 'child-1', result: Promise.resolve({ stopReason: 'completed', output }), dispose: async () => {} } } }
   const call = { get: (n) => (n === 'subagents' ? subagents : undefined) }
   const parent = { session: { id: 's1', header: {} }, options: {} }
   const out = await executeNode({ store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: schema, execution_mode: 'agent' }, model: { id: 'm1', provider: 'p1', tier: 'L1' }, parent, ctx: call, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1' })
@@ -1193,10 +1198,20 @@ test('executor: agentOptions 已定义（continuable 分支不再 ReferenceError
   const sc = '"_selfcheck":{"completed":["x"],"missing":[],"confidence":0.9,"evidence":"e"}'
   let continuableSpec = null
   let spawnOpts = null
+  // 0.2.x：一次性与 continuable 首建共用 startActivation（差别只在是否 dispose）——
+  // 用 label 前缀区分被测分支（cortex:n-cc = continuable，cortex:n-spawn = 一次性）
   const subagents = {
-    startContinuable: async (spec) => { continuableSpec = spec; return { childId: 'child-1' } },
-    followup: async () => {},
-    start: async (kind, opts) => { spawnOpts = opts; return { result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '{"result":"spawn-ok",' + sc + '}' }] }), dispose: async () => {}, localAgent: { session: { events: [] } }, id: 'm' } }
+    startActivation: async (spec) => {
+      if (String(spec?.label ?? '').startsWith('cortex:n-cc')) continuableSpec = spec
+      else spawnOpts = spec
+      return {
+        childId: 'child-1',
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '{"result":"spawn-ok",' + sc + '}' }] }),
+        dispose: async () => {}
+      }
+    },
+    sendMessage: async () => 'mid',
+    drainChildren: async () => {}
   }
   // waitContinuableOutput 需要读到该轮的 assistant/message 才能取回文本
   const sessions = { get: () => ({ events: [{ type: 'assistant/message', data: { content: [{ type: 'text', text: '{"result":"cc-ok",' + sc + '}' }] } }] }) }
@@ -1225,7 +1240,7 @@ test('executor: agentOptions 已定义（continuable 分支不再 ReferenceError
     parent, ctx: call, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1'
   })
   assert.ok(spawnOpts, 'spawn 分支被调用')
-  assert.equal(spawnOpts.agentOptions.maxTokens, 6000, '预期输出 3000 → 预算 6000（≥注册表 2048）')
+  assert.equal(spawnOpts.request.agentOptions.maxTokens, 6000, '预期输出 3000 → 预算 6000（≥注册表 2048）')
   assert.equal(outSpawn.status, 'complete')
   assert.equal(outSpawn.fallbackUsed, false)
 })
@@ -1234,7 +1249,7 @@ test('executor: agent v2 降级——子智能体空输出 → 单轮 chat 兜�
   const dir = mkTmpDir('cx-agent-fb-')
   const store = new JsonlStore(dir)
   const schema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string' }, _selfcheck: { type: 'object', additionalProperties: false, properties: { completed: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } }, confidence: { type: 'number' }, evidence: { type: 'string' } }, required: ['completed', 'missing', 'confidence', 'evidence'] } }, required: ['result', '_selfcheck'] }
-  const subagents = { start: async () => ({ result: Promise.resolve({ stopReason: 'error', output: [] }), dispose: async () => {}, localAgent: { session: { events: [] } }, id: 'm' }) }
+  const subagents = { startActivation: async () => ({ childId: 'child-1', result: Promise.resolve({ stopReason: 'error', output: [] }), dispose: async () => {} }) }
   const llm = { stream: () => (async function* () {
     yield { type: 'text-delta', text: '{"result":"fb-ok","_selfcheck":{"completed":["x"],"missing":[],"confidence":0.9,"evidence":"e"}}' }
     yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 } }
@@ -1702,6 +1717,18 @@ test('weight-learn: suggestWeights——样本不足拒绝/权重域合法/增�
   for (const d of Object.values(s.deltas)) assert.ok(Math.abs(d) <= 0.3 + 1e-9, '增量截幅（防突变）')
 })
 
+test('weight-learn: 成本/延迟/失败率是惩罚维——高成本对应低产出时权重应上调而非下调', async () => {
+  const { suggestWeights } = await import('../lib/engine/weight-learn.js')
+  const samples = Array.from({ length: 10 }, (_, i) => ({
+    estimatedQuality: 1, successRate: 1, riskFit: 1,
+    cost: i * 0.001, latencyMs: i * 100, failureRate: i * 0.05,
+    outcomeQuality: 1 - i * 0.08, success: 1
+  }))
+  const s = suggestWeights(samples, 'balanced')
+  assert.ok(s.ok)
+  for (const k of ['c', 'l', 'f']) assert.ok(s.deltas[k] > 0, `${k} 权重应上调（惩罚维方向反转；旧实现会下调）`)
+})
+
 test('router: env.weights 覆盖基线权重（学习链③ 生效通道）', () => {
   // q 权重拉满 + 其余为 0 → 质量维度主导；与基线决策可不同（仅验证覆盖不报错且候选全评分）
   const models = [{ id: 'm1', provider: 'p', tier: 'L1', status: 'active', capabilities: ['general'], latencyP95Ms: 100, successRate: 0.9, failureRate: 0.05, defaultQuality: 0.8, price: { inputPer1k: 0.001, outputPer1k: 0.002 } }]
@@ -1857,4 +1884,246 @@ test('compute: 契约键归一化/同名 op 直配/规格 op 集合——统计�
   assert.deepEqual(schemaKeyToOp('words'), { op: 'term_frequency' }) // 排行形状保持原语义（别名表首匹配）
   // op 白名单与别名表口径一致：所有 op 名均可被 statKeyNorm 表达（无漏配）
   for (const op of ALL_OPS) assert.ok(statKeyNorm(op).length > 0, `op ${op} 应有归一化键`)
+})
+
+test('executor DSH 0.3: getAll 枚举——PTC root 只 run_code 时保留静态白名单/静态 deny；native root 仍按注册过滤', () => {
+  const ptc = { get: (n) => (n === 'tools' ? { getAll: () => [{ name: 'run_code' }] } : undefined) }
+  const allowPtc = executorAllowList(ptc, ['tssdp_'])
+  assert.ok(allowPtc.includes('read') && allowPtc.includes('web_search') && allowPtc.includes('web_fetch'), 'PTC root 下 program bindings 不可枚举 → 保留静态 allow（基础集+扩展集）')
+  assert.ok(!allowPtc.includes('skill'), '不可枚举时不臆造 skill/mcp 工具')
+  const denyPtc = executorDenyList(ptc)
+  assert.ok(denyPtc.includes('write') && denyPtc.includes('pwsh'), 'PTC root 下 deny 用静态高危清单（仅提示词约束）')
+  assert.ok(!denyPtc.includes('run_code'), '保留传输名不进入 deny')
+  // 无 unscoped root（0.3 getAll 抛 ToolRegistryUnavailableError 的形态）：工具服务在但枚举失败——
+  // 不允许把“不知道”当成“高危工具不存在”，allow 保留静态集、deny 返回静态高危清单。
+  const noRoot = { get: (n) => (n === 'tools' ? { getAll() { throw new Error('no unscoped root') } } : undefined) }
+  assert.ok(executorAllowList(noRoot).includes('read') && executorAllowList(noRoot).includes('web_search'), '无 root 时 allow 保留静态集')
+  const denyNoRoot = executorDenyList(noRoot)
+  assert.ok(denyNoRoot.includes('write') && denyNoRoot.includes('pwsh'), '有 tools 服务但无 root 时 deny 走静态清单')
+  assert.ok(!denyNoRoot.includes('run_code'), '静态 deny 仍排除传输名 run_code')
+  const native = { get: (n) => (n === 'tools' ? { getAll: () => [{ name: 'read' }, { name: 'write' }, { name: 'web_search' }] } : undefined) }
+  const allowNative = executorAllowList(native)
+  assert.ok(allowNative.includes('web_search') && !allowNative.includes('web_fetch'), 'native root 列出真实工具 → 未注册的 web_fetch 剔除')
+  assert.deepEqual(executorDenyList(native), ['write'], 'native root 按注册高危过滤')
+})
+
+test('executor: waitContinuableOutput 按基线只看本轮输出——续轮不返回上一轮旧文本', async () => {
+  const events = [{ type: 'assistant/message', data: { content: [{ type: 'text', text: 'OLD-TURN-OUTPUT' }] } }]
+  const session = { get seq() { return events.length }, snapshotEvents: () => events }
+  let status = 'running'
+  const ctx = {
+    get: (name) => {
+      if (name === 'sessions') return { get: (id) => (id === 'child-wait' ? session : undefined) }
+      if (name === 'agents') return { get: (id) => (id === 'child-wait' ? { status } : undefined) }
+      return undefined
+    }
+  }
+  // 第 2 轮：会话里已有第 1 轮输出；新输出 700ms 后才到（真实模型 > 600ms 稳定性阈值）
+  const timer = setTimeout(() => {
+    events.push({ type: 'assistant/message', data: { content: [{ type: 'text', text: 'NEW-TURN-OUTPUT' }] } })
+    status = 'idle'
+  }, 700)
+  try {
+    const t0 = Date.now()
+    const out = await waitContinuableOutput(ctx, 'child-wait', 3000, undefined, 1)
+    assert.equal(out, 'NEW-TURN-OUTPUT', '必须等到基线之后的新 assistant 消息，不能 600ms 后稳定返回旧文本')
+    assert.ok(Date.now() - t0 >= 600, '旧实现约 600ms 就会返回 OLD-TURN-OUTPUT')
+  } finally {
+    clearTimeout(timer)
+  }
+})
+
+test('executor: waitContinuableOutput live 会话被 0.3 自动释放后从持久化日志读本轮输出', async () => {
+  const stored = [
+    { type: 'assistant/message', data: { content: [{ type: 'text', text: 'PREV-ROUND' }] } },
+    { type: 'assistant/message', data: { content: [{ type: 'text', text: 'CURRENT-ROUND' }] } }
+  ]
+  const ctx = {
+    get: (name) => {
+      if (name === 'sessions' || name === 'agents') return { get: () => undefined }
+      if (name === 'sessionPersistence') return {
+        async open() { return { async read() { return { events: stored } }, async close() {} } }
+      }
+      return undefined
+    }
+  }
+  const out = await waitContinuableOutput(ctx, 'child-gone', 800, undefined, 1)
+  assert.equal(out, 'CURRENT-ROUND', '会话已自动删除时仍应从持久化日志取基线后的本轮输出（旧实现超时返回 null）')
+})
+
+test('quality: agreement 标量按值比较（不得恒 1）；agreeWithExpected 对错误字符串得 0', () => {
+  assert.equal(agreement(1, 2), 0, 'agreement(1,2) 旧实现恒 1')
+  assert.equal(agreement('a', 'b'), 0)
+  assert.equal(agreement('a', 'a'), 1)
+  assert.equal(agreement(null, null), 1)
+  assert.equal(agreement(null, 0), 0)
+  assert.equal(agreement({ a: 1 }, { a: 1 }), 1)
+  assert.equal(agreeWithExpected('wrong', 'right'), 0, '确定性 correctness 不能被错误字符串锁死为 1')
+  assert.equal(agreeWithExpected('right', 'right'), 1)
+})
+
+test('quality: 硬门槛独立于自定义 weights；null/NaN 不冒充实测质量', () => {
+  const q = scoreQuality({ correctness: 0.9, safety: 0.2 }, { correctness: 1 })
+  assert.ok(q.hardFails.some((h) => h.dim === 'safety'), '裁剪权重时 safety 硬门槛仍生效')
+  assert.equal(q.pass, false)
+  assert.equal(scoreScalarOf({ overall: null }), null, 'null 不是 0 分证据')
+  assert.equal(scoreScalarOf({ overall: '' }), null)
+  assert.equal(scoreScalarOf({ overall: NaN }), null)
+  assert.equal(scoreScalarOf({ overall: 0.8 }), 0.8)
+  assert.ok(!Number.isNaN(asQualityScore({ overall: NaN }).overall), 'NaN 质量不被原样透传')
+})
+
+test('executor: continuable 会话被 0.3 自动释放后仍拿到输出与真实用量（持久化回退）', async () => {
+  const dir = mkTmpDir('cx-cc-gone-')
+  const store = new JsonlStore(dir)
+  const schema = { type: 'object', additionalProperties: false, properties: { result: { type: 'string' }, _selfcheck: { type: 'object', additionalProperties: false, properties: { completed: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } }, confidence: { type: 'number' }, evidence: { type: 'string' } }, required: ['completed', 'missing', 'confidence', 'evidence'] } }, required: ['result', '_selfcheck'] }
+  const events = [{
+    type: 'assistant/message',
+    data: {
+      content: [{ type: 'text', text: '{"result":"ok","_selfcheck":{"completed":["x"],"missing":[],"confidence":0.9,"evidence":"e"}}' }],
+      usage: { inputTokens: 12, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 0 }
+    }
+  }]
+  let disposed = 0
+  const subagents = { async startActivation() { return { childId: 'child-gone', result: Promise.resolve({ stopReason: 'completed', output: [] }), dispose: async () => { disposed += 1 } } } }
+  const persistence = { async open() { return { async read() { return { events } }, async close() {} } } }
+  const ctx = {
+    get: (name) => {
+      if (name === 'subagents') return subagents
+      if (name === 'sessionPersistence') return persistence
+      if (name === 'sessions' || name === 'agents') return { get: () => undefined }
+      return undefined
+    }
+  }
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const out = await executeNode({
+    store,
+    node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: schema, execution_mode: 'agent' },
+    model: { id: 'm1', provider: 'p1', tier: 'L1', maxOutputTokens: 2048, price: { inputPer1k: 0.001, outputPer1k: 0.002, cachedPer1k: 0.0005 } },
+    parent, ctx, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1',
+    continuableCorrection: true, continuableTimeoutMs: 1000
+  })
+  assert.equal(out.status, 'complete', '会话已释放时仍应取回本轮输出（旧实现超时→chat 回退失败）')
+  assert.equal(out.value.result, 'ok')
+  assert.equal(out.usage.input, 14, 'input = 未缓存 12 + cacheRead 2（来自持久化日志）')
+  assert.equal(out.usage.cached, 2)
+  assert.equal(out.cost > 0, true, '用量计费仍按真实单价计算')
+  assert.equal(out.correctionChildId, 'child-gone')
+  await releaseContinuable(subagents, { parent, childIds: ['child-gone'] })
+  assert.equal(disposed, 1)
+})
+
+test('l0: 沙箱隔离——构造器链不能逃逸到宿主代码生成（真实子进程 flag 拦截）', () => {
+  const { runL0 } = l0m
+  // 用 String.fromCharCode 拼出 'constructor' 关键字，绕过静态禁词；旧实现里 ({}).constructor.constructor
+  // 拿到宿主 Function → 执行 'return 40+2' 得到 42。新实现子进程 createContext codeGeneration.strings=false，
+  // 该构造器调用必须抛 EvalError（无法从字符串生成代码），不能返回任何数值。
+  const exploit = 'function run(){ const k=String.fromCharCode(99,111,110,115,116,114,117,99,116,111,114); const F=({})[k][k]; return F(\'return 40+2\')() }'
+  assert.throws(() => runL0({ code: exploit }, null), /l0:/, '构造器链逃逸必须被沙箱拦截')
+})
+
+test('l0: 静态禁词只扫代码 token——字符串/正则字面量里的 this/constructor/url 不误拒', () => {
+  const ok = runL0({ code: 'function run(input){ return { label: "this constructor http://example.com", n: Array.isArray(input) ? input.length : 0 } }' }, ['a'])
+  assert.equal(ok.n, 1)
+  assert.match(ok.label, /constructor/, '字符串数据内容原样保留')
+  const re = runL0({ code: 'function run(input){ return { hit: /this/.test(String(input)) } }' }, 'this is ok')
+  assert.equal(re.hit, true, '正则字面量里的 this 不应触发禁词；正则可在沙箱运行')
+  assert.throws(() => compileL0('function run(){ return this }'), /禁止/, '真实代码 this 仍拒绝')
+  assert.throws(() => compileL0('function run(){ return ({}).constructor }'), /禁止/, '真实代码 constructor 仍拒绝')
+  assert.throws(() => compileL0('function run(){ return require("fs") }'), /禁止/, '真实代码 require 仍拒绝')
+})
+
+test('budget: spend 拒绝 NaN/Infinity；S 档配额计入非 L3 的最强模型', () => {
+  const b = createBudget(1)
+  assert.equal(spend(b, 'exec', NaN), false)
+  assert.equal(spend(b, 'exec', Infinity), false)
+  assert.equal(b.used.exec, 0, '非有限金额不得污染 used（否则预算锁 fail-open）')
+  const usage = [1, 2, 3].map((i) => ({ taskId: 't1', role: 'B', tier: 'L1', model: 'custom-strong', kind: 'x', cost: 0.001, id: 'u' + i }))
+  const attempts = [1, 2, 3].map((i) => ({ nodeId: 'n1', model: 'custom-strong', tier: 'L1', id: 'a' + i }))
+  const r = sTierCheck({ maxCallsPerNode: 2, maxCostPerTask: 1, maxCostRatio: 1 }, usage, attempts, 'n1', 1, 'custom-strong')
+  assert.equal(r.used.calls, 3, '最强模型非 L3 也必须计入 S 档用量')
+  assert.equal(r.ok, false, '每节点 S 调用 3 > 2 应拦截')
+  assert.match(r.reason, /每节点/)
+})
+
+test('queue: 高额度下一次 resume 放满全部名额（guard 不得截断已成功的放号）', () => {
+  const q = createAdmissionQueue({ globalLimit: 20, perTaskLimit: 20 })
+  q.pause('t1')
+  for (let i = 0; i < 20; i++) q.submit({ taskId: 't1', run: () => new Promise(() => {}) })
+  assert.equal(q.stats().waiting, 20, '暂停期全部排队')
+  q.resume('t1')
+  assert.equal(q.stats().running, 20, '一次 resume 放满 20 个名额（旧 guard 只放到 ~10）')
+})
+
+test('recovery: 小样本模式忽略、模式重放受限额、L3 不原地升级、新 attempt 分类优先', () => {
+  const small = [{ id: 'fp-1', node_type: 'x', failure_type: FAILURE_TYPES.TRANSIENT, failure_count: 1, recovery_success_count: 1, best_recovery_action: RECOVERY_ACTIONS.SWITCH }]
+  const dSmall = decideRecovery({ node: { taskType: 'x', auto: false, attemptCount: 0, depth: 1 }, attempt: { stopReason: 'error', reason: 'boom', error: 'timeout', modelTier: 'L1', model: 'm' }, patterns: small, models: [], risk: 0.2 })
+  assert.equal(dSmall.patternUsed, undefined, '1/1 小样本模式不得重放')
+  assert.equal(dSmall.action, RECOVERY_ACTIONS.RETRY, '回退默认瞬时重试')
+  const big = [{ id: 'fp-2', node_type: 'x', failure_type: FAILURE_TYPES.TRANSIENT, failure_count: 10, recovery_success_count: 9, best_recovery_action: RECOVERY_ACTIONS.RETRY }]
+  const dBig = decideRecovery({ node: { taskType: 'x', attemptCount: 2, depth: 1 }, attempt: { stopReason: 'error', reason: 'boom', error: 'timeout', modelTier: 'L1', model: 'm' }, patterns: big, models: [], risk: 0.2 })
+  assert.equal(dBig.patternUsed, undefined, '达到 maxRetry 后不得重放 retry 模式')
+  assert.equal(dBig.action, RECOVERY_ACTIONS.SWITCH)
+  const dType = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1, failureType: FAILURE_TYPES.QUALITY_FAILURE }, attempt: { stopReason: 'error', reason: 'boom', error: 'timeout', modelTier: 'L1', model: 'm' }, patterns: [], models: [], risk: 0.2 })
+  assert.equal(dType.failureType, FAILURE_TYPES.TRANSIENT, '新 attempt 分类优先于旧 node.failureType')
+  const dL3 = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1 }, attempt: { stopReason: 'completed', reason: 'schema invalid', modelTier: 'L3', model: 'm', gate: 'gate2', gate0: { ok: false } }, patterns: [], models: [], risk: 0.2 })
+  assert.equal(dL3.failureType, FAILURE_TYPES.QUALITY_FAILURE)
+  assert.notEqual(dL3.action, RECOVERY_ACTIONS.ATTEMPT_UPGRADE, 'L3 不能“升级”到同 tier')
+  assert.ok([RECOVERY_ACTIONS.DECOMPOSE, RECOVERY_ACTIONS.ESCALATE].includes(dL3.action))
+})
+
+test('recovery: 失败模式 id 唯一（非连续序列不碰撞）', () => {
+  const patterns = [{ id: 'fp-5', node_type: 'y', failure_type: 'X', failure_count: 1, recovery_success_count: 0, best_recovery_action: RECOVERY_ACTIONS.RETRY }]
+  const item = learnFromFailure(patterns, { node_type: 'z', failure_type: 'X', recovery_action: RECOVERY_ACTIONS.RETRY }, true)
+  assert.equal(item.id, 'fp-6', '应取现有最大序号 +1，而不是 length+1（会与 fp-2 撞车）')
+  assert.equal(new Set(patterns.map((p) => p.id)).size, patterns.length, '无重复 id')
+})
+
+test('router: mqc reason 使用真正最便宜候选（升级返回 mqc-upgrade）', () => {
+  const base = { provider: 'p', tier: 'L1', status: 'active', capabilities: ['general'], latencyP95Ms: 100, successRate: 0.9, failureRate: 0.05 }
+  const models = [
+    { ...base, id: 'cheap', defaultQuality: 0.5, price: { inputPer1k: 0.0001, outputPer1k: 0.0002 } },
+    { ...base, id: 'strong', defaultQuality: 0.95, price: { inputPer1k: 0.001, outputPer1k: 0.002 } }
+  ]
+  const node = [{ nodeId: 'n1', taskType: 'general', capabilities: ['general'], risk: 0.2, expected_output_tokens: 100 }]
+  const r = routeNodes(models, node, { mode: 'balanced', mqcThreshold: 0.1 })
+  assert.equal(r.decisions[0].chosen, 'strong', '高质候选应触发 MQC 升级')
+  assert.match(r.decisions[0].reason, /^mqc-upgrade/, '升级决策不得误报 cheapest-mqc（旧实现传 current==chosen）')
+  const single = routeNodes([models[0]], node, { mode: 'balanced', mqcThreshold: 0.1 })
+  assert.match(single.decisions[0].reason, /^cheapest-mqc/, '单候选/无升级仍为 cheapest-mqc')
+})
+
+test('router: 多个独占媒体能力必须全部具备（动态只命中一个不得放行）', () => {
+  const m = { id: 'm', provider: 'p', tier: 'L1', status: 'active', capabilities: ['general'], price: { inputPer1k: 0.001, outputPer1k: 0.002 }, latencyP95Ms: 100, successRate: 0.9, failureRate: 0.05, defaultQuality: 0.8 }
+  const node = [{ nodeId: 'n', taskType: 'coding', capabilities: ['image_analysis', 'audio_video_analysis'], risk: 0.2, expected_output_tokens: 500 }]
+  const onlyOne = new Map([['m', new Map([['coding', new Set(['image_analysis'])]])]])
+  assert.equal(routeNodes([m], node, { mode: 'balanced', dynamicCaps: onlyOne }).decisions[0].chosen, null, '缺 audio_video_analysis 动态能力 → 不得入候选（旧实现只看 exclusive[0]）')
+  const both = new Map([['m', new Map([['coding', new Set(['image_analysis', 'audio_video_analysis'])]])]])
+  assert.equal(routeNodes([m], node, { mode: 'balanced', dynamicCaps: both }).decisions[0].chosen, 'm', '两项独占能力齐备 → 放行')
+})
+
+test('fingerprint: templateScoreOf 在 successes 缺失/非数时不产生 NaN', () => {
+  const noSuccess = templateScoreOf({ metrics: { samples: 5 }, confidence: 0.6 })
+  assert.ok(Number.isFinite(noSuccess), '缺 successes 时回退 confidence，不得 NaN')
+  const normal = templateScoreOf({ metrics: { samples: 5, successes: 4, avgQuality: 0.8 }, version: 2 })
+  assert.ok(Number.isFinite(normal), '正常样本分数有限')
+  assert.ok(normal > noSuccess, '实测样本优先于 confidence')
+})
+
+test('recovery: 模式重放 attempt_upgrade 也遵守 L3 不原地升级并生成 targetTier', () => {
+  const patterns = [{ id: 'fp-up', node_type: 'x', failure_type: FAILURE_TYPES.QUALITY_FAILURE, failure_count: 10, recovery_success_count: 9, best_recovery_action: RECOVERY_ACTIONS.ATTEMPT_UPGRADE, confidence: 0.9 }]
+  const attemptBase = { stopReason: 'completed', reason: 'schema invalid', gate: 'gate2', gate0: { ok: false } }
+  const dL3 = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1 }, attempt: { ...attemptBase, modelTier: 'L3' }, patterns, models: [], risk: 0.2 })
+  assert.notEqual(dL3.action, RECOVERY_ACTIONS.ATTEMPT_UPGRADE, 'L3 不得走模式重放的原地升级')
+  assert.equal(dL3.patternUsed, undefined, 'L3 下该模式不适用，应回退默认树')
+  const dL1 = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1 }, attempt: { ...attemptBase, modelTier: 'L1' }, patterns, models: [], risk: 0.2 })
+  assert.equal(dL1.action, RECOVERY_ACTIONS.ATTEMPT_UPGRADE)
+  assert.equal(dL1.targetTier, 'L2', '模式重放升级必须给出合法 targetTier')
+  assert.equal(dL1.patternUsed, 'fp-up')
+})
+
+test('recovery: confidence=null 的模式条目按计数比回退，不被误过滤', () => {
+  const patterns = [{ id: 'fp-nullconf', node_type: 'x', failure_type: FAILURE_TYPES.TRANSIENT, failure_count: 10, recovery_success_count: 9, best_recovery_action: RECOVERY_ACTIONS.RETRY, confidence: null }]
+  const d = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1 }, attempt: { stopReason: 'error', reason: 'boom', error: 'timeout', modelTier: 'L1', model: 'm' }, patterns, models: [], risk: 0.2 })
+  assert.equal(d.patternUsed, 'fp-nullconf', '缺 confidence 应回退 9/10，而不是 Number(null)=0 被过滤')
 })

@@ -39,6 +39,7 @@ const PLUGIN_URL = new URL('../app-pkg/index.js', import.meta.url).href
 function makeMockCtx(stateDir, extraGet) {
   const tools = []
   const commands = []
+  const listeners = []
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     tools: {
@@ -89,7 +90,9 @@ function makeMockCtx(stateDir, extraGet) {
       return { dispose: () => { for (const d of disposers) { try { d() } catch { /* 忽略 */ } } } }
     },
     _tools: tools,
-    _commands: commands
+    _commands: commands,
+    _listeners: listeners,
+    on(name, listener) { listeners.push({ name, listener }); return () => { const i = listeners.findIndex((x) => x.listener === listener); if (i >= 0) listeners.splice(i, 1) } }
   }
   return ctx
 }
@@ -135,6 +138,32 @@ test('插件契约与装载（apply 注册 13 工具 + /cortex 命令 + 心跳�
   assert.ok(heartbeat.version)
   assert.ok(Array.isArray(heartbeat.models))
   assert.ok(heartbeat.models.includes('deepseek-v4-flash'))
+})
+
+test('插件契约: webserver/index-inject 发布 __CORTEX_CFG__.uiPort（不再硬编码 8788）', async () => {
+  const stateDir = mkTmpDir('cortex-inject-')
+  const mod = await import(PLUGIN_URL)
+  const ctx = makeMockCtx(stateDir)
+  await mod.apply(ctx, { stateDir, uiEnabled: false, uiPort: 8799, settleIntervalMs: 0, watchdogTickMs: 0 })
+  const hit = ctx._listeners.find((l) => l.name === 'webserver/index-inject')
+  assert.ok(hit, '应订阅 webserver/index-inject')
+  const table = []
+  hit.listener(table)
+  const row = table.find((r) => r.kind === 'global' && r.name === '__CORTEX_CFG__')
+  assert.ok(row, '注入 global 行 __CORTEX_CFG__')
+  assert.equal(row.value.uiPort, 8799, '使用配置的 uiPort（控制台关闭时回退配置端口）')
+})
+
+test('插件契约: uiPort=0 且服务未监听时不注入 uiPort:0', async () => {
+  const stateDir = mkTmpDir('cortex-inject-zero-')
+  const mod = await import(PLUGIN_URL)
+  const ctx = makeMockCtx(stateDir)
+  await mod.apply(ctx, { stateDir, uiEnabled: false, uiPort: 0, settleIntervalMs: 0, watchdogTickMs: 0 })
+  const hit = ctx._listeners.find((l) => l.name === 'webserver/index-inject')
+  assert.ok(hit)
+  const table = []
+  hit.listener(table)
+  assert.equal(table.find((r) => r.name === '__CORTEX_CFG__'), undefined, '未拿到真实端口时不注入 0；客户端回退默认 8788')
 })
 
 test('/cortex 强制编排生效——默认分支调用自动流水线（此前仅回显占位）', async () => {
@@ -687,6 +716,35 @@ test('L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+API / reset �
   const removed = rst(stateDir)
   assert.ok(removed.includes('l0_capabilities.json'), 'reset 应清除 L0 能力库文件')
 })
+test('UI 时间维度 + 拟态图表：30d 范围、四档网格、面积渐变、天桶轴标签', async () => {
+  const html = (await import('../lib/ui-server.js')).renderPage()
+  // ① 时间维度：范围选择器必须含 30d（服务端 timelinePayload 已在 >7 天跨度切天桶，见 service.test）
+  const sel = html.slice(html.indexOf('id="tlRange"'), html.indexOf('id="tlRange"') + 260)
+  assert.ok(sel.includes('value="720"'), '范围选择器应含 30d（720h）')
+  assert.ok(sel.includes('value="24"') && sel.includes('value="168"') && sel.includes('value="all"'), '24h/7d/全部 保留')
+  // ② 范围→文案单一来源：新增范围不得只在某处生效（曾有两处内联三元各写一遍）
+  assert.ok(html.includes('function tlCallsLabelKey('), '调用数文案应由单一映射函数生成')
+  assert.ok(html.includes("tlRange==='720' ? 'tl.30d'"), 'tlLabelKey 应映射 30d')
+  assert.ok(html.includes("'tl.30d'") && html.includes("'tl.30dCalls'"), '30d 中英文词条齐全')
+  // ③ 拟态图表样式：凸起卡片 + 内凹画布 + 主题变量（亮色主题单独覆盖同一组变量）
+  assert.ok(html.includes('--nm-hi') && html.includes('--nm-lo') && html.includes('--nm-sunk'), '拟态阴影变量存在')
+  assert.ok(/html\[data-theme="light"\]\{[^}]*--nm-lo/.test(html), '亮色主题应覆盖拟态阴影变量')
+  assert.ok(html.includes('inset 5px 5px 12px var(--nm-lo)'), '图表画布应内凹（嵌入面板）')
+  // ④ 图表读数辅助：四档水平网格 + 线下渐变面积（token/成本各有渐变）+ 天桶轴标签
+  assert.ok(html.includes("class=\"gl\"") || html.includes('class="gl"'), '应绘制水平网格线')
+  assert.ok(html.includes("id=\"gArea\"") || html.includes('id="gArea"'), 'token 视图应有面积渐变')
+  assert.ok(html.includes('gCost'), '成本视图应有独立渐变')
+  assert.ok(html.includes('function xLabelOf') || /xLabelOf=\(h\)/.test(html), 'x 轴标签应按桶粒度切换格式')
+  assert.ok(html.includes('h.length===10'), '天桶键（YYYY-MM-DD）应显示 MM-DD')
+  // ⑤ 卡片迷你趋势线：时间维度下沉到卡片一级（同源 lastPoints、随范围即时切换）
+  assert.ok(html.includes('function sparkOf') || /sparkOf\s*=\s*\(getter/.test(html), '卡片应渲染 sparkline')
+  assert.ok(html.includes('.spark-box'), 'sparkline 容器样式存在（拟态内凹）')
+  assert.ok(html.includes("'trend-cost'") && html.includes("'trend-calls'") && html.includes("'trend-models'"), '三张趋势卡都应挂 sparkline')
+  // ⑥ 时间线显式标注"当前时间窗口"（与趋势图同窗口），避免两套口径的误读
+  assert.ok(html.includes('id="tlWinHint"'), '时间线面板应有当前窗口提示')
+  assert.ok(html.includes("'tl.win'"), '当前窗口提示词条存在（中英）')
+})
+
 test('UI 修复：L0 独立 tabpanel + 评测完成刷新矩阵', async () => {
   const html = (await import('../lib/ui-server.js')).renderPage()
   // ① L0 tab 有独立容器（此前只有按钮无 data-panel → 点击空白）
@@ -746,4 +804,28 @@ test('/cortex models 子命令——enable/disable/未知词不误触 reset', as
   assert.ok((await stub._def.handler({ rawInput: 'models fallback show' })).text.includes('兜底执行模型'))
   const listed = await stub._def.handler({ rawInput: 'models' })
   assert.ok(listed.text.includes('未启用'), '列表首行给出兜底状态（默认不启用）')
+})
+
+test('控制台：data-i18n / data-i18n-ph / data-i18n-title 的静态键都在 I18N 词典中', () => {
+  const src = fs.readFileSync(new URL('../lib/ui-server.js', import.meta.url), 'utf8')
+  const keys = [...src.matchAll(/data-i18n(?:-ph|-title)?="([^"]+)"/g)].map((m) => m[1])
+  const missing = [...new Set(keys)].filter((k) => !src.includes(`'${k}':`) && !src.includes(`"${k}":`))
+  assert.ok(keys.length > 100, '应扫描到控制台静态 i18n 属性')
+  assert.deepEqual(missing, [], '缺失词典项会导致英文界面回退中文或显示原始键')
+})
+
+test('CLI ui：异步监听失败/status 上报 lastError，不再假报已启动', async () => {
+  const { createCommandHandlers } = await import('../lib/cli.js')
+  const h = createCommandHandlers({}, {})
+  const failing = { start: () => 8788, status: () => null, lastError: () => new Error('listen EADDRINUSE'), stop() {} }
+  const started = await h.ui('start', '', failing)
+  assert.equal(started.kind, 'error')
+  assert.match(started.text, /EADDRINUSE/, '输出真实监听失败原因')
+  const status = await h.ui('status', '', failing)
+  assert.equal(status.kind, 'error')
+  assert.match(status.text, /EADDRINUSE/, 'status 不再只报已停止')
+  const healthy = { start: () => 8788, status: () => ({ port: 8799, startTime: 'now' }), lastError: () => null, stop() {} }
+  const ok = await h.ui('start', '', healthy)
+  assert.equal(ok.kind, 'success')
+  assert.match(ok.text, /8799/, '成功时输出实际 listening 端口')
 })

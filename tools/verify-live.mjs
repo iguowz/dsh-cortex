@@ -76,7 +76,7 @@ try {
   const routing = await get('/api/routing')
   // 六维权重来自"已应用"或"样本建议"（建议模式不自动突变 → applied 恒 null 是正常态）
   const w = routing.json?.applied ?? routing.json?.suggestion?.weights ?? null
-  check('/api/routing 六维权重可读', routing.ok && w != null && ['q', 's', 'r', 'c', 'l', 'f'].some((k) => Number.isFinite(Number(w[k]))),
+  check('/api/routing 六维权重可读', routing.ok && w != null && ['q', 's', 'r', 'c', 'l', 'f'].every((k) => Number.isFinite(Number(w[k]))),
     `模式 ${routing.json?.mode}｜` + Object.entries(w ?? {}).filter(([, v]) => Number.isFinite(Number(v))).map(([k, v]) => `${k}=${v}`).join(' '))
   // 页面侧由 present 标记（RT_DIM/rtText）守护：权重必须走维度词表渲染，不得直接上屏 JSON 串
   check('页面路由权重走维度词表渲染', page.text.includes('RT_DIM') && page.text.includes('rtText'),

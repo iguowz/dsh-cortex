@@ -9,7 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import yaml from 'js-yaml'
-import { CortexService, heuristicModelEntry, buildSuggestedTree, dependencyLevels, settlePool, pendingLeafCount, estimateACost, A_CACHE_HIT_RATIO, isPeakNow, diffOfUsage, observedMqcOf, valueAndPareto, prefReasonCoverage, PREFERENCE_REASON_COVERAGE, BUILTIN_CAPABILITIES, splitTextBy, statsSchemaCompatible } from '../lib/service.js'
+import { CortexService, DEFAULT_CONFIG, heuristicModelEntry, buildSuggestedTree, dependencyLevels, settlePool, pendingLeafCount, estimateACost, A_CACHE_HIT_RATIO, isPeakNow, diffOfUsage, observedMqcOf, valueAndPareto, prefReasonCoverage, PREFERENCE_REASON_COVERAGE, BUILTIN_CAPABILITIES, splitTextBy, statsSchemaCompatible, subagentDimsOf } from '../lib/service.js'
 import { outputBudgetOf, OUTPUT_BUDGET_FLOOR, OUTPUT_BUDGET_CAP } from '../lib/engine/executor.js'
 import { createBudget } from '../lib/engine/budget.js'
 import { driftOf } from '../lib/engine/router.js'
@@ -180,6 +180,74 @@ test('service: fixAgent（/V3）——fixAgentAuto 开启时 escalate→纠偏�
   const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
   assert.ok(r.succeeded === true && r.model, '纠偏子 Agent 应直接交付结果')
   assert.equal(svc.store.get('nodes', 'T0.1').status, 'complete', '节点应标记完成（fix-agent）')
+  const fixedNode = svc.store.get('nodes', 'T0.1')
+  assert.equal(fixedNode.resultValue, '修正后的正确结果：周报摘要', '直接交付的答案必须成为节点产出（不再保留旧/空产出）')
+  assert.ok(fixedNode.attemptId, '节点必须关联本次 fix-agent 尝试（轨迹可追溯）')
+})
+
+test('service: fix-agent answer 按 output_schema 校验后落结构对象；非法答案拒绝直接完成', async () => {
+  const dir = mkTmpDir('cortex-fixagent-schema-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const schema = { type: 'object', required: ['result'], properties: { result: { type: 'string' } } }
+  // 直接校验物料化逻辑：围栏 JSON 可解析；非 JSON / 缺 required 被拒绝；无 schema 普通文本保持字符串
+  assert.deepEqual(svc.materializeFixAnswer('```json\n{"result":"ok"}\n```', { output_schema: schema }).value, { result: 'ok' })
+  assert.equal(svc.materializeFixAnswer('不是 JSON', { output_schema: schema }).ok, false)
+  assert.match(svc.materializeFixAnswer(JSON.stringify({}), { output_schema: schema }).error, /output_schema/)
+  assert.equal(svc.materializeFixAnswer('周报摘要', { output_schema: null }).value, '周报摘要')
+  assert.deepEqual(svc.materializeFixAnswer({ result: '结构化对象答案' }, { output_schema: schema }).value, { result: '结构化对象答案' }, 'LLM 直接给结构化 detail 时也应校验并交付')
+  assert.deepEqual(svc.materializeFixAnswer(JSON.stringify({ result: '字符串化 schema 答案' }), { output_schema: JSON.stringify(schema) }).value, { result: '字符串化 schema 答案' }, 'output_schema 为 JSON 字符串时也能校验')
+  assert.equal(svc.materializeFixAnswer('', { output_schema: schema }).ok, false, '空字符串答案拒绝')
+  // 全流程：schema 匹配的 JSON answer 必须落成对象（旧实现把字符串原样写入 resultValue）
+  svc.config.fixAgentAuto = true
+  const llm = fakeLlm([JSON.stringify({ action: 'answer', detail: JSON.stringify({ result: '结构化修复结果' }), confidence: 0.9 })])
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: 'a', task_type: 'x', capability: ['general'], quality_target: 0.8, output_schema: schema }] })
+  svc.store.append('attempts', { id: 'att-f', taskId: started.taskId, nodeId: 'T0.1', model: 'm', tier: 'L1', status: 'failed', stopReason: 'completed', gate0: { ok: false, violations: ['x'] }, failureType: 'QUALITY_FAILURE', reason: null })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'failed', type: 'executor', output_schema: JSON.stringify(schema), quality: { overall: 0.2, hardFails: [], pass: false }, qualityScore: { overall: 0.2, hardFails: [], pass: false } })
+  const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(r.succeeded, true, 'schema 匹配的 fix-agent answer 可直接交付')
+  assert.deepEqual(svc.store.get('nodes', 'T0.1').resultValue, { result: '结构化修复结果' }, 'resultValue 必须是对象而非 JSON 字符串')
+  assert.equal(svc.store.get('nodes', 'T0.1').quality, null, '直接交付后必须清除上一轮失败质量（不得挂着旧失败分）')
+  assert.equal(svc.store.get('nodes', 'T0.1').qualityScore, null, 'qualityScore 同步清除')
+})
+
+test('service: fix-agent retry_prompt 的非字符串 detail 统一序列化（不再 [object Object]）', async () => {
+  const dir = mkTmpDir('cortex-fixagent-retry-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const llm = fakeLlm([JSON.stringify({ action: 'retry_prompt', detail: { reason: '重新计算', field: 'x' }, confidence: 0.8 })])
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: 'a', task_type: 'x', capability: ['general'], quality_target: 0.8 }] })
+  const task = svc.store.get('tasks', started.taskId)
+  const node = svc.store.getNode(started.taskId, 'T0.1')
+  const fix = await svc.fixSuggestion(node, { failureType: 'QUALITY_FAILURE' }, task)
+  assert.equal(fix.action, 'retry_prompt')
+  assert.equal(typeof fix.detail, 'string', '对象 detail 必须序列化为提示字符串')
+  assert.match(fix.detail, /重新计算/)
+  assert.match(fix.detail, /"field"/)
+})
+
+test('service: recover 在任何 fixAgent 直答/软纠偏前拦截治理否决（fail-closed）', async () => {
+  const dir = mkTmpDir('cortex-recover-veto-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  svc.config.fixAgentAuto = true
+  let fixCalls = 0
+  svc.fixSuggestion = async () => { fixCalls += 1; return { action: 'answer', detail: '不应被交付', agent: 'm', source: 'test' } }
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'x', domain: 'd', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: 'a', task_type: 'x', capability: ['general'], quality_target: 0.8 }] })
+  svc.store.append('attempts', { id: 'att-v', taskId: started.taskId, nodeId: 'T0.1', model: 'm', tier: 'L1', status: 'failed', stopReason: 'completed', gate0: { ok: false, violations: ['x'] }, failureType: 'QUALITY_FAILURE' })
+  svc.store.update('nodes', { id: 'T0.1', taskId: started.taskId, status: 'blocked_by_veto', type: 'executor', governance: { verdict: 'VETO', reason: 'tests' }, resultValue: { stale: true } })
+  const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, parent)
+  assert.equal(r.succeeded, false, '治理冻结的恢复请求不得成功')
+  assert.equal(r.action, 'human', '应返回人工处理指令（先解除否决）')
+  assert.equal(fixCalls, 0, 'fix-agent 不得被调用（避免直答绕过）')
+  const n = svc.store.getNode(started.taskId, 'T0.1')
+  assert.equal(n.status, 'blocked_by_veto', '节点保持冻结状态')
+  assert.deepEqual(n.resultValue, { stale: true }, '旧产出不被 complete 覆盖')
 })
 
 test('service: planAgent（/V3）——auto 拆解由最强模型规划生成；非法方案拒绝', async () => {
@@ -394,7 +462,7 @@ test('service: 嵌套投影 {totals}（真实宿主形态）采到 output', () =
   assert.equal(svc.settleSessionUsage(), 1)
   const u = svc.store.query('usage', (u) => u.kind === 'conversation').at(-1)
   assert.equal(u.estimated, false, '真实投影应标 estimated=false')
-  assert.equal(u.tokens.input, 150, 'input = uncached(100) + cacheRead(50)')
+  assert.equal(u.tokens.input, 160, 'input = uncached(100) + cacheRead(50) + cacheWrite(10)（计费输入总量）')
   assert.equal(u.tokens.output, 40, '嵌套投影 outputTokens 应被采集（此前读扁平 tu.uncachedInputTokens 恒 0）')
   assert.equal(u.tokens.cached, 60, 'cached = cacheRead(50) + cacheWrite(10)')
 })
@@ -410,7 +478,7 @@ test('service: recordAToolCall 嵌套投影采到 output', () => {
   assert.equal(rec.estimated, false, '投影命中 → estimated=false')
   assert.equal(rec.role, 'A')
   assert.equal(rec.tokens.output, 60, 'recordAToolCall 从嵌套投影采到 output（此前恒 0，A 成本漏计输出）')
-  assert.equal(rec.tokens.input, 230, 'input = uncached(200) + cacheRead(30)')
+  assert.equal(rec.tokens.input, 235, 'input = uncached(200) + cacheRead(30) + cacheWrite(5)（计费输入总量）')
 })
 
 test('service: settle 独立链——工具调用明细后 conversation 仍记账（共享链回归保护）', () => {
@@ -1257,6 +1325,49 @@ test('ui: timelinePayload 时间维度聚合（小时桶 + 事件流）', () => 
   assert.ok(!tl.events.some((e) => e.kind === 'usage' && e.model === 'deepseek-v4-pro'), '不得硬编码 deepseek-v4-pro')
 })
 
+test('ui: timelinePayload 事件流与图表同窗口（时间维度一致）', () => {
+  const dir = mkTmpDir('cortex-tl-win-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: path.resolve('config/models.yaml') })
+  const now = Date.now()
+  const hour = 3600 * 1000
+  // 窗口内（1h 前）与窗口外（30h 前）各一条 attempt + 一条 usage
+  svc.store.append('attempts', { id: 'att-in', taskId: 't', nodeId: 'T0.1', model: 'm', tier: 'L1', status: 'complete', at: new Date(now - 1 * hour).toISOString() })
+  svc.store.append('attempts', { id: 'att-out', taskId: 't', nodeId: 'T0.2', model: 'm', tier: 'L1', status: 'complete', at: new Date(now - 30 * hour).toISOString() })
+  svc.store.append('usage', { taskId: 't', role: 'A', kind: 'start', model: 'm', tier: 'L2', tokens: { input: 10, output: 5, cached: 0 }, cost: 0.001, at: new Date(now - 1 * hour).toISOString() })
+  svc.store.append('usage', { taskId: 't', role: 'A', kind: 'start', model: 'm', tier: 'L2', tokens: { input: 10, output: 5, cached: 0 }, cost: 0.002, at: new Date(now - 30 * hour).toISOString() })
+  const tl24 = timelinePayload(svc, 24)
+  assert.ok(tl24.events.some((e) => e.id === 'att-in'), '24h 窗口内事件应保留')
+  assert.ok(!tl24.events.some((e) => e.id === 'att-out'), '24h 窗口外事件不得出现在时间线（与图表同口径）')
+  assert.ok(!tl24.events.some((e) => e.kind === 'usage' && e.cost === 0.002), '窗口外 usage 同样不出现')
+  // 全量窗口（all）从最早记录起：两条都应可见
+  const tlAll = timelinePayload(svc, 'all')
+  assert.ok(tlAll.events.some((e) => e.id === 'att-out'), '全量窗口应包含 30h 前事件')
+})
+
+test('ui: timelinePayload 长跨度自适应天桶（30d）——不被 720 个点压垮且总量不丢', () => {
+  const dir = mkTmpDir('cortex-tl-day-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: path.resolve('config/models.yaml') })
+  const now = Date.now()
+  const day = 24 * 3600 * 1000
+  // 20 天前 / 10 天前 / 1 天前各一条：跨度 > 7 天 → 应走「天」桶（否则 30d 窗口会出现 720 个点）
+  svc.store.append('usage', { taskId: 't', role: 'A', kind: 'start', model: 'm', tier: 'L2', tokens: { input: 10, output: 5, cached: 0 }, cost: 0.001, estimated: false, at: new Date(now - 20 * day).toISOString() })
+  svc.store.append('usage', { taskId: 't', role: 'A', kind: 'start', model: 'm', tier: 'L2', tokens: { input: 20, output: 5, cached: 0 }, cost: 0.002, estimated: false, at: new Date(now - 10 * day).toISOString() })
+  svc.store.append('usage', { taskId: 't', role: 'A', kind: 'start', model: 'm', tier: 'L2', tokens: { input: 30, output: 5, cached: 0 }, cost: 0.003, estimated: false, at: new Date(now - 1 * day).toISOString() })
+  const tl30 = timelinePayload(svc, 720)
+  assert.equal(tl30.bucket, 'day', '30d 窗口应切「天」桶（跨度 > 7 天）')
+  assert.ok(tl30.points.length <= 32, `30d 的天桶数应为约 30 个（实际 ${tl30.points.length}）`)
+  assert.equal(tl30.points.filter((p) => p.hour.length === 10).length, tl30.points.length, '天桶键应为 YYYY-MM-DD（页面据此显示 MM-DD 轴标签）')
+  assert.ok(Math.abs(tl30.points.reduce((s, p) => s + p.cost, 0) - 0.006) < 1e-9, '天桶聚合不得丢成本（20/10/1 天前三条全计入）')
+  // 24h/7d 仍走小时桶（细粒度趋势不变）
+  assert.equal(timelinePayload(svc, 24).bucket, 'hour')
+  assert.equal(timelinePayload(svc, 168).bucket, 'hour')
+  assert.equal(timelinePayload(svc, 168).points.length, 168, '7d 窗口仍为 168 个小时桶')
+  // 全量窗口跨度 > 7 天（最早记录在 20 天前）→ 同样切天桶，且总量守恒
+  const tlAll = timelinePayload(svc, 'all')
+  assert.equal(tlAll.bucket, 'day')
+  assert.ok(Math.abs(tlAll.points.reduce((s, p) => s + p.cost, 0) - 0.006) < 1e-9)
+})
+
 test('ui: /api/matrix 模型×能力矩阵（四维画像聚合）', async () => {
   const dir = mkTmpDir('cortex-mx-')
   const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
@@ -1556,6 +1667,31 @@ test('ui: 生命周期——stop 主动销毁活跃 SSE 连接（插件卸载不
   })
   const outcome = await Promise.race([closed, new Promise((r) => setTimeout(() => r('timeout'), 3000))])
   assert.notEqual(outcome, 'timeout', 'stop 后 SSE 连接应被销毁（否则卸载/宿主退出挂起）')
+})
+
+test('ui: 端口被占用——listen 异步错误经 onError 上报，不再以未捕获异常终止宿主', async () => {
+  const svc = makeService()
+  // 第一个实例占用 OS 分配的端口；第二个实例复用同一端口模拟"旧 dsh web/孤儿控制台仍在监听"。
+  const first = createUiServer(svc, { port: 0 })
+  first.start()
+  await new Promise((r) => setTimeout(r, 250))
+  const port = first.status()?.port
+  assert.ok(port > 0, '第一个实例应成功监听')
+  const errors = []
+  const second = createUiServer(svc, { port, onError: (error) => errors.push(error) })
+  try {
+    // 修复前：server.listen 的 EADDRINUSE 是异步 'error' 事件，start() 的 try/catch 捕获不到，
+    // Node 按未捕获异常终止整个进程（dsh 宿主 fatal uncaught exception）。
+    second.start()
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(errors.length, 1, '启动失败必须进入 onError 回调')
+    assert.equal(errors[0]?.code, 'EADDRINUSE')
+    assert.equal(second.status(), null, '失败实例不得报告运行中')
+    assert.equal(second.lastError()?.code, 'EADDRINUSE', 'lastError 保留失败原因供命令面诊断')
+  } finally {
+    second.stop()
+    first.stop()
+  }
 })
 
 test('界面语言：控制台语言跟随 DSH 通用设置（读设置文档/服务、写设置服务、未设置不覆盖回退）', async () => {
@@ -3425,6 +3561,107 @@ test('service: recover HUMAN 决策后失败 attempts 标 critical（A4）', asy
   assert.ok(atts.length === 3 && atts.every((a) => a.critical === true), '无自动恢复手段的失败全部标 critical（' + JSON.stringify(atts.map((a) => a.critical)) + '）')
 })
 
+test('service: recover 成功重执行后保留新 resultValue/quality（旧 node 快照不得覆盖）', async () => {
+  const dir = mkTmpDir('cortex-recover-out-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const started = await svc.startTask({ goal: '恢复产出保留', profile: { task_type: 'general', risk: 0.1, quality_requirement: 0.8, budget_limit: 0.05 } })
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  const baseNode = svc.store.getNode(started.taskId, 'T0.1')
+  svc.store.update('nodes', { ...baseNode, status: 'failed', resultValue: { result: 'old-bad' }, quality: { overall: 0.2 }, failureType: 'TRANSIENT', failureReason: 'timeout', risk: 0.1, depth: 1 })
+  svc.store.append('attempts', { id: 'att-transient', taskId: started.taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'error', reason: 'timeout', failureType: 'TRANSIENT', cost: 0.001 })
+  svc.resolveRecoveryModel = () => svc.model('deepseek-v4-flash')
+  svc.executeOneNode = async (task, n) => {
+    // 真实 executeOneNode 会写回节点（新产出/质量/attemptId）——stub 必须模拟这一点，才能验证 recover 的最终落库不丢数据
+    svc.store.update('nodes', { ...n, status: 'complete', finalModel: 'deepseek-v4-flash', resultValue: { result: 'fixed-good' }, quality: { overall: 0.96, hardFails: [], pass: true }, qualityScore: { overall: 0.96, hardFails: [], pass: true }, attemptId: 'att-new', failureType: null, failureReason: null })
+    return { status: 'complete', cost: 0.002, usage: { input: 10, output: 5, cached: 0 }, selfCheck: { confidence: 0.96, completed: ['x'], missing: [] }, value: { result: 'fixed-good' }, latencyMs: 10, fromCache: false, diagnostic: null }
+  }
+  const r = await svc.recover({ task_id: started.taskId, node_id: 'T0.1' }, null)
+  assert.equal(r.succeeded, true, '瞬时失败应被自动重试并成功（action=' + r.action + '）')
+  const node = svc.store.getNode(started.taskId, 'T0.1')
+  assert.equal(node.status, 'complete')
+  assert.deepEqual(node.resultValue, { result: 'fixed-good' }, '重执行写回的新产出必须保留')
+  assert.equal(node.quality?.overall, 0.96, '重执行写回的质量分必须保留')
+  assert.equal(node.attemptId, 'att-new', '新 attempt 引用必须保留')
+})
+
+test('service: continuable 纠偏真实记账——attempt/usage/预算/节点产出 + 续轮用量只计增量', async () => {
+  // mock 一个 0.3 子代理环境：startActivation 建持久会话；sendMessage 在会话里追加下一轮 assistant 输出
+  const events = [{
+    type: 'assistant/message',
+    data: {
+      content: [{ type: 'text', text: JSON.stringify({ result: 'corrected-1', _selfcheck: { completed: ['x'], missing: [], confidence: 0.9, evidence: 'ok' } }) }],
+      usage: { inputTokens: 12, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 0 }
+    }
+  }]
+  const session = { id: 'child-1', header: {}, get seq() { return events.length }, snapshotEvents: () => events }
+  const childAgent = { id: 'child-1', status: 'idle', session }
+  let disposed = 0
+  const subagents = {
+    async startActivation(spec) {
+      return { childId: 'child-1', result: Promise.resolve({ stopReason: 'completed', output: [] }), dispose: async () => { disposed += 1 } }
+    },
+    async sendMessage() {
+      events.push({
+        type: 'assistant/message',
+        data: {
+          content: [{ type: 'text', text: JSON.stringify({ result: 'corrected-2', _selfcheck: { completed: ['x'], missing: [], confidence: 0.9, evidence: 'ok' } }) }],
+          usage: { inputTokens: 20, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 }
+        }
+      })
+      return 'inbox-1'
+    }
+  }
+  const services = {
+    subagents,
+    sessions: { get: (id) => (id === 'child-1' ? session : null) },
+    agents: { get: (id) => (id === 'child-1' ? childAgent : null) }
+  }
+  const ctx = makeContext({ get: (name) => services[name] })
+  const svc = new CortexService(ctx, { stateDir: mkTmpDir('cortex-contcorr-'), modelsFile: null })
+  svc.config.continuableCorrection = true
+  const parent = { id: 'p1', session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'soft correction', profile: { task_type: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.05 } }, parent)
+  svc.decompose({ task_id: started.taskId, parent_id: 'T0', children: [{ goal: '子1', task_type: 'general', capability: ['general'] }] })
+  const node = {
+    ...svc.store.getNode(started.taskId, 'T0.1'),
+    execution_mode: 'agent',
+    output_schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string' } }, required: ['result'] }
+  }
+  svc.store.update('nodes', node)
+  const model = svc.model('deepseek-v4-flash')
+  const attempt = { id: 'att-cc', taskId: started.taskId, nodeId: 'T0.1', model: model.id, tier: model.tier, status: 'failed', failureType: 'QUALITY_FAILURE' }
+  const decision = { action: 'retry_prompt', fixPrompt: 'fix it', failureType: 'QUALITY_FAILURE', softCorrection: true, softIndex: 1, targetModel: model.id }
+  const task = svc.store.get('tasks', started.taskId)
+
+  const first = await svc.runContinuableCorrection(decision, node, attempt, task, parent, null)
+  assert.equal(first.succeeded, true, JSON.stringify(first))
+  assert.equal(first.usedContinuable, true)
+  const atts1 = svc.store.query('attempts', (a) => a.taskId === started.taskId && a.nodeId === 'T0.1')
+  assert.equal(atts1.length, 1, 'continuable 纠偏必须写一条真实 attempt（此前 0）')
+  assert.equal(atts1[0].kind, 'continuable-correction')
+  assert.equal(atts1[0].usage.input, 14, 'input = 未缓存 12 + cacheRead 2')
+  assert.equal(atts1[0].usage.cached, 2)
+  assert.ok(atts1[0].cost > 0, '成本进入账本（不再只出现在返回值里）')
+  const usage1 = svc.store.query('usage', (u) => u.taskId === started.taskId && u.kind === 'continuable-correction')
+  assert.equal(usage1.length, 1, 'usage 唯一成本账本写入 1 行')
+  assert.equal(first.nodePatch.resultValue.result, 'corrected-1', '纠偏产出写进节点补丁')
+  assert.equal(first.nodePatch.attemptId, atts1[0].id, 'attempt 引用写进节点补丁')
+
+  // 第二轮：同一 continuable 会话续跑。会话事件是累积的，但只应计新增 token（不重复计第一轮）
+  const node2 = { ...svc.store.getNode(started.taskId, 'T0.1'), ...first.nodePatch }
+  const second = await svc.runContinuableCorrection(decision, node2, attempt, task, parent, 'child-1')
+  assert.equal(second.succeeded, true, JSON.stringify(second))
+  const atts2 = svc.store.query('attempts', (a) => a.taskId === started.taskId && a.nodeId === 'T0.1')
+  assert.equal(atts2.length, 2)
+  assert.equal(atts2[1].usage.input, 20, '第二轮只计新增输入 token（基线扣减）')
+  assert.equal(atts2[1].usage.cached, 0, '第二轮无缓存命中')
+  assert.equal(second.nodePatch.resultValue.result, 'corrected-2')
+  // 释放：桥已登记 activation（本用例不触发 done 路径，手动释放并确认精确释放）
+  const { releaseContinuable } = await import('../lib/engine/subagent-bridge.js')
+  assert.equal(await releaseContinuable(subagents, { parent, childIds: ['child-1'] }), true)
+  assert.equal(disposed, 1)
+})
+
 test('service: 强制编排中途失败——任务终态化 failed + T0 留痕 + 错误含任务 id（A6）', async () => {
   const dir = mkTmpDir('cortex-forced-fail-')
   const svc = new CortexService(makeContext({ get: (n) => (n === 'llm' ? {} : undefined) }), { stateDir: dir, modelsFile: null })
@@ -4166,4 +4403,55 @@ test('service: 控制台行内展开在自动刷新后自动恢复（expandedTas
   } finally {
     ui.stop()
   }
+})
+
+test('service: 执行器默认只读 preset 与随包 bundle patch 一致（0.3 工具硬隔离）', () => {
+  // 0.3 接缝不再接受 toolFilter：安全边界只能由 preset 承担，默认值必须指向随包提供的只读预设
+  assert.equal(DEFAULT_CONFIG.executorAgentPreset, 'cortex-readonly')
+  assert.equal(makeService().config.executorAgentPreset, 'cortex-readonly')
+  const patch = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patch, /id: preset-cortex-readonly/, 'bundle patch 必须定义预设行')
+  assert.match(patch, /^\s+id: cortex-readonly$/m, '预设公开 id 与默认配置一致')
+  assert.match(patch, /name: '@deepseek-ai\/dsh-tool-fs'/, '装配只读文件工具')
+  assert.match(patch, /write: false/, '写工具关闭')
+  assert.match(patch, /edit: false/, '编辑工具关闭')
+  assert.ok(!/dsh-tool-(pwsh|bash|terminal)/.test(patch), '预设不装配 shell/终端工具')
+  assert.ok(!/id: tool-subagent|name: '@deepseek-ai\/dsh-tool-subagent'/.test(patch), '预设不装配子代理工具（禁止递归）')
+})
+
+test('service: 0.3 PTC-only 工具枚举回退到可执行静态白名单（部门 mode 的 tool_allow 不被收窄）', () => {
+  const svc = makeService()
+  svc.ctx = makeContext({ get: (name) => (name === 'tools' ? { getAll: () => [{ name: 'run_code' }] } : undefined) })
+  const names = svc.registeredToolNames()
+  assert.ok(names.includes('read') && names.includes('glob') && names.includes('read_image'), '基础只读集保留')
+  assert.ok(names.includes('web_search') && names.includes('web_fetch'), '静态只读扩展保留（不再只剩 run_code）')
+  assert.ok(!names.includes('run_code'), '传输名不进入可执行白名单')
+  assert.deepEqual(names, svc.executorAllowListSafe(), '与执行器缺省白名单口径一致')
+  // 枚举失败/空注册表（无 unscoped root）同样走静态白名单，不得静默收窄部门 tool_allow
+  const svcEmpty = makeService()
+  svcEmpty.ctx = makeContext({ get: (name) => (name === 'tools' ? { getAll: () => [] } : undefined) })
+  assert.deepEqual(svcEmpty.registeredToolNames(), svcEmpty.executorAllowListSafe(), '空枚举结果 → 静态白名单')
+  const svcThrow = makeService()
+  svcThrow.ctx = makeContext({ get: (name) => (name === 'tools' ? { getAll: () => { throw new Error('no root') } } : undefined) })
+  assert.deepEqual(svcThrow.registeredToolNames(), svcThrow.executorAllowListSafe(), '枚举抛错 → 静态白名单')
+})
+
+test('service: 评分/评判子代理结果解析——structured 缺失时回退 output 文本 JSON', () => {
+  // 0.3 本部署 structured 捕获常不可用：若只读 result.structured，Gate2/评测已记成本却静默返回 null
+  assert.deepEqual(subagentDimsOf({ structured: { correctness: 0.9 } }), { correctness: 0.9 }, 'structured 优先')
+  assert.deepEqual(subagentDimsOf({ output: [{ type: 'text', text: '```json\n{"correctness":0.8,"safety":1}\n```' }] }), { correctness: 0.8, safety: 1 }, 'output 文本 JSON 回退')
+  assert.equal(subagentDimsOf({ output: [] }), null, '无输出 → null（不伪造分数）')
+  assert.equal(subagentDimsOf(null), null)
+})
+
+test('locale: ctx.profileContext.patchPath 优先于 DSH_PROFILE 默认 profile（非 web profile 回退语言不读错）', async () => {
+  const { LocalePreference } = await import('../lib/locale.js')
+  const dir = mkTmpDir('cortex-locale-profile-')
+  const patch = path.join(dir, 'profiles', 'custom', 'cordis.patch.yml')
+  fs.mkdirSync(path.dirname(patch), { recursive: true })
+  fs.writeFileSync(patch, '- id: locale\n  config:\n    preference: en\n')
+  const ctx = { get: (name) => (name === 'profileContext' ? { patchPath: patch } : undefined) }
+  const locale = new LocalePreference(ctx, { homeDir: dir })
+  assert.equal(locale.settingsFiles[0], patch, '真实 profile patch 排第一')
+  assert.equal(locale.effective(), 'en', '读出非 web profile 的语言')
 })

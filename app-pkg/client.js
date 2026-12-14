@@ -32,6 +32,17 @@ window.__ModuleLoader__.load({
     /** 本次插件需要的 ClientContext 服务（与官方 ui-jobs 同风格：服务名，非包名）。 */
     const inject = ['slots', 'locale']
 
+    // Cortex 控制台 origin 的唯一来源：宿主通过 index 注入 window.__CORTEX_CFG__（见 lib/index.js
+    // webserver/index-inject）；旧加载器/无注入时回退默认 8788（既定独立端口语义）。
+    function cortexUiOrigin() {
+      // 显式 >0 判断：uiPort=0 曾被 || 当缺失回退 8788，而随机端口场景应由宿主注入实际端口；
+      // 这里只接受正数端口，缺失/0/非法值才回退默认 8788。
+      var raw = window.__CORTEX_CFG__ && window.__CORTEX_CFG__.uiPort
+      var n = Number(raw)
+      var port = Number.isFinite(n) && n > 0 ? n : 8788
+      return 'http://127.0.0.1:' + port
+    }
+
     /**
      * 侧边栏 foot 动作槽（owner share={wide}）：wide=展开列（图标+文字 42px 行），rail=56px 圆钮。
      * 协调化：①图标=SVG 单色线稿（盾形钟面——定时注入与目标守卫语义，
@@ -65,7 +76,7 @@ window.__ModuleLoader__.load({
       var label = wide ? jsx('span', { children: t('watchdog.label') }) : null
       return jsx('button', {
         onClick: function () {
-          window.open('http://127.0.0.1:8788/watchdog', '_blank')
+          window.open(cortexUiOrigin() + '/watchdog', '_blank')
         },
         onMouseEnter: function () { setHover(true) },
         onMouseLeave: function () { setHover(false) },
@@ -98,7 +109,7 @@ window.__ModuleLoader__.load({
      * 端口与侧边栏一致（回退 8788——Cortex 端口保持独立的既定语义）。
      */
     function CortexSection(_props) {
-      var base = 'http://127.0.0.1:' + ((window.__CORTEX_CFG__ && window.__CORTEX_CFG__.uiPort) || 8788)
+      var base = cortexUiOrigin()
       function btn(label, url) {
         return jsx('button', {
           onClick: function () { window.open(url, '_blank') },
@@ -239,9 +250,12 @@ window.__ModuleLoader__.load({
     // t：词典的 zh 基准值同时是**兜底**——DSH 语言包未覆盖本词典（例如 ja）时仍显示中文而不是键名。
     // bind 结果缓存一次（bind 每次调用都会新建查询函数；本函数在渲染热路径上被调用数百次）。
     var translate = null
+    // ClientContext 只在 apply(ctx) 的字面作用域里存在；t() 在其内部被渲染热路径调用，
+    // 必须从模块级引用拿 ctx.locale（此前直接读未声明的 ctx → ReferenceError 被 catch → 英文永远失效）。
+    var localeCtx = null
     var t = function (key, v) {
       if (translate === null) {
-        try { translate = ctx && ctx.locale && ctx.locale.bind ? ctx.locale.bind('cortex') : false } catch { translate = false }
+        try { translate = localeCtx && localeCtx.locale && localeCtx.locale.bind ? localeCtx.locale.bind('cortex') : false } catch { translate = false }
       }
       var entry = L10N[key]
       var label = translate ? translate(key) : null
@@ -1098,7 +1112,7 @@ window.__ModuleLoader__.load({
     /** 会话「任务」面板主体（卡片/看板/甘特 + 部门模式追加"部门"视图；节点详情抽屉）。 */
     function TasksView(props) {
       var sessionId = props.sessionId
-      var baseUrl = props.baseUrl || 'http://127.0.0.1:8788'
+      var baseUrl = props.baseUrl || cortexUiOrigin()
       var modeS = useState('cards'); var mode = modeS[0]; var setMode = modeS[1]
       var dataS = useState(null); var data = dataS[0]; var setData = dataS[1]
       var errS = useState(null); var err = errS[0]; var setErr = errS[1]
@@ -1247,6 +1261,9 @@ window.__ModuleLoader__.load({
 
     /** 客户端插件主体：注册侧边栏 foot 动作 + 设置弹窗 section 页 + 会话「任务」tab。 */
     function apply(ctx) {
+      // 记录 ClientContext 供 t() 延迟绑定 locale（必须在任何槽渲染前设置）
+      localeCtx = ctx
+      translate = null
       ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
         name: 'sidebar.footer.action',
         id: 'cortex-watchdog',
@@ -1274,7 +1291,7 @@ window.__ModuleLoader__.load({
         label: () => t('tasks.title'),
         inject: (sessionId) => ({
           sessionId,
-          baseUrl: 'http://127.0.0.1:' + ((window.__CORTEX_CFG__ && window.__CORTEX_CFG__.uiPort) || 8788)
+          baseUrl: cortexUiOrigin()
         })
       }, TasksView))
     }

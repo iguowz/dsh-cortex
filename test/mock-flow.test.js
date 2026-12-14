@@ -249,10 +249,14 @@ test('mock 全流程: agent 模式经子智能体执行（工具白名单/模型
   assert.equal(byNode[agentNode].status, 'complete', 'agent 路径经子智能体成功')
   assert.equal(host.calls.spawn.length, 1, '该节点恰好一次子智能体派生')
   const spawn = host.calls.spawn[0]
-  assert.equal(spawn.spec.label, `cortex:${agentNode}`, '子智能体标签可追溯节点')
+  assert.equal(spawn.label, `cortex:${agentNode}`, '子智能体标签可追溯节点（0.2.x：label 在激活层）')
   assert.ok(spawn.spec.agentOptions?.model, '子智能体继承路由选定的模型（子模型 = 按能力匹配）')
-  assert.ok(spawn.spec.toolFilter.allow.includes('read') && spawn.spec.toolFilter.allow.includes('glob'), '只读工具集放行')
-  assert.ok(!spawn.spec.toolFilter.allow.includes('write') && !spawn.spec.toolFilter.allow.includes('pwsh'), '写/shell 类工具不放行（执行器不越权）')
+  // 0.2.x 接缝不再接受 toolFilter（子代理工具面由宿主 preset 决定）：执行器把白/黑名单转成
+  // 提示词约束下发——断言“允许集仍进提示词 + 高危集进禁用清单”，越权防护的意图不静默丢失
+  assert.ok(/可用工具（仅限）：/.test(spawn.prompt), '白名单以提示词明文下发（0.2.x 无 toolFilter 参数）')
+  const allowLine = String(spawn.prompt).split('可用工具（仅限）：')[1].split('\n')[0]
+  assert.ok(allowLine.includes('read') && allowLine.includes('glob'), '只读工具集放行')
+  assert.ok(!/\b(write|pwsh)\b/.test(allowLine), '写/shell 类工具不在白名单（执行器不越权）')
   assert.ok(spawn.spec.maxDepth >= 1, '派生深度受限（执行器不能再派生子智能体）')
   assert.ok(spawn.prompt.includes('docs/report.md'), '输入文件清单进入提示词（子智能体知道读什么）')
   assert.equal(byNode[computeNode].status, 'complete', 'compute 节点由引擎确定性执行')

@@ -50,9 +50,13 @@ A condensed log of the capabilities added after the initial release (full per-ro
 - **Quality & routing depth**: Gate3.5 red-team, per-dimension capability profiles (`dims_profile`, EMA) fed by evaluation *and* production Gate2/review, **drift monitoring** with automatic routing penalties, value score + Pareto frontier, static-baseline reset, effective price override (3-tier priority), L1/L2/L3 cache, deterministic statistics via `type:"compute"` engine nodes, and an **L0 deterministic tool library** that is generated and sandbox-verified at runtime.
 - **Maintainability pass**: shared numeric helpers (`lib/engine/util.js`) replace nine sets of duplicated implementations; the browser bundle's UI text lives in one dictionary (a regression test forbids hard-coded Chinese in the bundle); dead exports/CSS/scripts were removed with evidence.
 
+- **Console time dimension & neumorphic charts**: the trend chart now offers **all / 24h / 7d / 30d**; spans over 7 days switch to **day buckets** automatically (30d is no longer crushed into 720 points), and the event timeline shares **one window** with the chart (no more "chart is 7d but the timeline is a month"). The visual follows a neumorphic treatment (`--nm-*` shadow variables, one set per theme: raised cards, sunken chart canvas, pill controls) plus four gridlines and a gradient area under the line.
+
 ## Install & Auto-Enable
 
 `dsh plugin` is the supported way: it installs the package into the profile, and because this package declares `dsh.bundle.patch` (= `cordis.patch.yml`), it is **automatically appended to `dsh.profile.bundles`** — enabled on next boot with no manual profile edits.
+
+**Compatibility**: this release (v0.4.0) targets **DSH 0.2.2 – 0.3.0** (`engines.dsh: ">=0.2.2-rc.1 <0.4.0-0"`, verified against **0.2.2-rc.5** and **0.3.0-rc.2**). DSH 0.2.2 introduced a **plugin compatibility gate** (an own `engines.dsh` decides alone; otherwise every `@deepseek-ai/dsh-*` peer is checked), and a stale peer range makes the whole bundle **skipped at boot** (no console, no tools). Host-seam differences are normalised in two files: `lib/engine/subagent-bridge.js` (rc.5 reads the `startActivation` request fields flat — the legacy nested request is still attached; `sendMessage`; exact release through `activation.dispose()`, never the whole-tree `drainDescendants` that would kill sibling subagents) and `lib/engine/dsh-compat.js` (0.2.2-rc.5: `Session.events` → `snapshotEvents()/seq`, `sessionPersistence.inspect` → `stat/open('read')`, `agents.resume` returns an `AgentHandle`, `resolveByPath` returns a Promise, `goals.complete/block` require a `GoalRef`, TokenUsage field normalisation, `Session.header` replaces `meta`, titles from `sessionTitle`/the log projection; 0.3.0: `ctx.tools.schemas()` removed → `getAll(scope)` — a PTC root lists only `run_code`, so when bindings are not enumerable the executor keeps its static allow/deny lists; registered session state moves to `ctx.sessionData` → usage reads prefer `session.readonlyView().getState('tokenUsage')` with the legacy `sessionProjections.stateOf` fallback).
 
 **From npm (published):**
 
@@ -133,7 +137,7 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 ### 3. Console REST (127.0.0.1:8788)
 
 ```
-GET  /api/overview · /api/timeline?hours=all|24|168 · /api/rate · /api/models
+GET  /api/overview · /api/timeline?hours=all|24|168|720 (6–8760h; spans over 7 days are aggregated per day, response carries bucket=hour|day) · /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
      /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events (SSE live)
      /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
@@ -195,7 +199,7 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 | Dimension | Supported |
 |---|---|
 | Input | text, files (read/glob/grep), **images** (read_image / MCP browser), URLs (web_search/web_fetch, read-only) — also **base64 images** (`data:image/...;base64` or `{image_base64, mime}`) auto-decoded to a real file for the executor |
-| Tools (agent mode) | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`** (read-only, default; override via `executorExtraTools`) + **`mcp__*`** (any configured MCP server — e.g. Playwright screenshots) + `skill` + business-plugin prefixes (default `tssdp_`) |
+| Tools (agent mode) | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`** (read-only, default; override via `executorExtraTools`) + **`mcp__*`** (any configured MCP server — e.g. Playwright screenshots) + `skill` + business-plugin prefixes (default `tssdp_`); **hard-enforced by the bundled `cortex-readonly` DSH agent preset** (no write/edit/shell/subagent) — override `executorAgentPreset` (`null` inherits the parent composition, or a custom preset id) |
 | Policy | `mediaPolicy`: `auto` (default — media input forces agent mode + contract), `reject` (explicit fast-fail with diagnosis), `pass_through` (hand to MCP) |
 | Output | structured JSON **+ optional top-level `artifacts` [{path, mime}]** — engine validates existence & magic bytes (png/jpeg/webp/gif/mp4/mp3/wav/pdf); invalid → node `failed` with audit trail |
 | By default denied | write/edit/shell (`pwsh`/`bash`/`run_code`) and re-orchestration (`subagent`/`workflow`/`cortex_*`/…) — an explicit per-node `tool_allow` swaps in a custom allow list for artifact-producing tasks |
@@ -220,7 +224,7 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 ## Development
 
 ```bash
-npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 512 tests
+npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 576 tests
 node scripts/mock-flow-scenario.mjs  # **mocked end-to-end scenario matrix** (success/failure/repair/recovery/governance/interaction/dept-vs-standard parity, 9/9, zero model calls)
 node scripts/org-scenario.mjs        # department probes & governance scenario matrix (incl. per-task organization mode, 17/17, zero model calls)
 node scripts/phase3-scenario.mjs     # phase-3 scenario matrix (queue/control/protocols/self-tune, 6/6, zero model calls)
@@ -229,6 +233,7 @@ node tools/verify-post-restart.mjs   # post-restart self-check (8 checks, incl. 
 node tools/verify-live.mjs [baseUrl]  # **live-instance self-check** (35 checks, read-only, zero model calls): page markers (removed UI absent, new UI present) + org/interaction/task/control/protocol/self-tune/overview + routing-weights data plane & rendering + **console-language follow (/api/lang + first-paint marker)** + per-task mode fields
 node scripts/verify-server.mjs       # isolated console (defaults to a **temporary state dir**, removed on exit; pass CORTEX_VERIFY_STATE_DIR to inspect real data)
 node tools/smoke-ui.mjs              # UI script syntax + SSE + model toggle
+node tools/continuable-smoke.mjs     # host-embedded helper (runContinuableSmoke(ctx,{parent}); not a standalone CLI) — startActivation → sendMessage → release on the current DSH seam
 ```
 
 **Versioning & releases**: the version is read from `package.json`; bumping it (e.g. `npm version patch`) and pushing to `main` — after tests pass — auto-creates an annotated tag `v<version>`, generates a GitHub Release from the git log, and publishes to npm. Pushing the tag is not re-CI'd (no duplicate runs).
@@ -242,7 +247,9 @@ lib/index.js       plugin entry (name/inject/apply + lifecycle, language-follow 
 lib/service.js     CortexService facade (high-level operations behind the tools)
 lib/tools.js       14 agent tools
 lib/cli.js         /cortex command group
-lib/ui-server.js   local web console (127.0.0.1:8788) + watchdog page
+lib/ui-server.js   local web console (127.0.0.1:8788: neumorphic charts / time ranges / SSE live) + watchdog page
+lib/engine/subagent-bridge.js  DSH subagent-seam adapter (0.2.x/0.3 startActivation/sendMessage/activation.dispose; flat request fields)
+lib/engine/dsh-compat.js      DSH host-seam compat layer (session events / token usage state & fields / tool listing / async workspace lookup / resume handle / GoalRef / persisted reads / session titles)
 lib/locale.js      console language bridge (DSH General-settings locale; read via settings service or settings.yaml, write via the official settings service)
 lib/watchdog.js    cross-workspace scheduled task injection + goal-loop remediation
 lib/watchdog-cli.js /cortex watchdog command handlers
@@ -265,4 +272,3 @@ Questions, suggestions and feature requests are welcome too.
 ## License
 
 MIT
-

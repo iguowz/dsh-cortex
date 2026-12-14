@@ -70,18 +70,26 @@ function registryStub(ws = {}) {
   map.set(String(wsObj.id), wsObj)
   return {
     get: (id) => map.get(String(id)),
-    resolveByPath: (p) => (String(p) === wsObj.path ? wsObj : null),
+    // rc.5：resolveByPath 返回 Promise（旧宿主同步）——测试走真实异步形态，确保调用方都 await
+    resolveByPath: async (p) => (String(p) === wsObj.path ? wsObj : null),
     list: () => [...map.values()],
     create: async (p, title) => { const w = { id: 'ws-new', title: title ?? null, path: p, sessionIds: [] }; map.set('ws-new', w); return w }
   }
 }
 
-/** agent stub：events 为数组引用（测试推进"对话完成"水位）；followup 记录并模拟宿主 append。 */
+/** agent stub：events 为数组引用（测试推进"对话完成"水位）；followup 记录并模拟宿主 append。
+ *  session 按 DSH 0.2.2-rc.5 形态构造：无 .events getter，只有 snapshotEvents() 与 seq——
+ *  若仍读 session.events，水位恒为 null、看门狗目标循环/任务列表测试会全部失败（回归防线）。 */
 function agentStub(sessionId = 's-1', events = []) {
+  const session = {
+    id: sessionId,
+    get seq() { return events.length },
+    snapshotEvents: () => events
+  }
   const agent = {
     id: sessionId,
     status: 'idle',
-    session: { id: sessionId, events },
+    session,
     followups: [],
     followup(message) {
       agent.followups.push(message)
@@ -179,16 +187,20 @@ test('watchdog: deriveNextFireAt——周期/一次性/已到期/非active', () 
   assert.equal(deriveNextFireAt({ ...atRule, progress: { lastTriggeredAt: at(2026, 8, 24, 11).toISOString() } }, now), null, '一次性已触发=null')
 })
 
-test('watchdog: resolveTarget——id/path/最新会话/session直指/缺失', () => {
+test('watchdog: resolveTarget——id/path/最新会话/session直指/缺失（rc.5 异步 resolveByPath）', async () => {
   const reg = registryStub()
-  assert.equal(resolveTarget({ target: { workspaceId: 'ws-1' } }, reg).ok, true)
-  assert.equal(resolveTarget({ target: { workspaceId: 'ws-1' } }, reg).sessionId, 's-1', '缺 sessionId → 工作区最新会话')
-  assert.equal(resolveTarget({ target: { workspacePath: 'C:/wk/one' } }, reg).ok, true, '路径动态解析')
-  assert.equal(resolveTarget({ target: { workspacePath: 'C:/x/none' } }, reg).ok, false)
+  assert.equal((await resolveTarget({ target: { workspaceId: 'ws-1' } }, reg)).ok, true)
+  assert.equal((await resolveTarget({ target: { workspaceId: 'ws-1' } }, reg)).sessionId, 's-1', '缺 sessionId → 工作区最新会话')
+  assert.equal((await resolveTarget({ target: { workspacePath: 'C:/wk/one' } }, reg)).ok, true, '路径动态解析（await Promise）')
+  assert.equal((await resolveTarget({ target: { workspacePath: 'C:/x/none' } }, reg)).ok, false)
   const noSess = registryStub({ sessionIds: [] })
-  assert.equal(resolveTarget({ target: { workspaceId: 'ws-1' } }, noSess).ok, false)
-  assert.equal(resolveTarget({}, reg).ok, false, '无目标 → workspace-not-found')
-  assert.equal(resolveTarget({ target: { sessionId: 's-9' } }, reg).ok, true, 'session 直指无需工作区')
+  assert.equal((await resolveTarget({ target: { workspaceId: 'ws-1' } }, noSess)).ok, false)
+  assert.equal((await resolveTarget({}, reg)).ok, false, '无目标 → workspace-not-found')
+  assert.equal((await resolveTarget({ target: { sessionId: 's-9' } }, reg)).ok, true, 'session 直指无需工作区')
+  // 路径解析拒绝（rc.5 realpath 失败）→ 业务原因 workspace-not-found，不抛出
+  const rejecting = { ...registryStub(), resolveByPath: async () => { throw new Error('ENOENT') } }
+  const bad = await resolveTarget({ target: { workspacePath: 'C:/missing' } }, rejecting)
+  assert.equal(bad.ok, false)
 })
 
 test('watchdog: parseEvalOutput——契约校验/越界/降级字段', () => {
@@ -219,6 +231,10 @@ test('watchdog: parseCliArgs——flags/正文/引号/--key=value', () => {
   assert.equal(eq.flags.rounds, '3'); assert.equal(eq.rest, '目标一||目标二')
   const short = parseCliArgs('--days 1,2,3 -- 正文 --x')
   assert.equal(short.flags.days, '1,2,3')
+  const spaced = parseCliArgs('--name "my task" --task "hello world" 正文')
+  assert.equal(spaced.flags.name, 'my task', '引号内空格保留为同一个值')
+  assert.equal(spaced.flags.task, 'hello world')
+  assert.equal(spaced.rest, '正文')
 })
 
 test('watchdog: buildEvalPrompt——转录截断', () => {
@@ -573,8 +589,18 @@ test('watchdog #126: 会话下线+宽限——持久化只读视图驱动评估�
   const watermark = watchdog.getRule(rule.id).progress.watermarkSeq
   // agent 下线（live 句柄消失）+ 持久化只读视图包含新事件（宽限已过）→ 评估执行
   ctx._set('agents', { get: () => undefined })
-  ctx._set('sessionPersistence', { inspect: async () => ({ events: Array.from({ length: watermark + 3 }, () => ({ type: 'assistant/message', data: {} })) }) })
+  // rc.5 形态：无 inspect；stat().eventCount 判完成 + open(id,'read').read() 取转录 + close 释放
+  let closed = 0
+  const storedEvents = Array.from({ length: watermark + 3 }, () => ({ type: 'assistant/message', data: {} }))
+  ctx._set('sessionPersistence', {
+    stat: async () => ({ eventCount: watermark + 3 }),
+    open: async (id, access) => {
+      assert.equal(id, 's-1'); assert.equal(access, 'read')
+      return { read: async () => ({ events: storedEvents }), close: async () => { closed += 1 } }
+    }
+  })
   await watchdog.tickOnce(Date.now() + 6 * 60 * 1000)
+  assert.equal(closed, 1, '离线读取的句柄在 finally 释放')
   assert.equal(llm.state.calls, 1, '离线宽限后完成一次评估（只读视图）')
   assert.equal(watchdog.getRule(rule.id).state, 'done')
 })
@@ -665,11 +691,19 @@ test('watchdog #126: ctx.goals 联动——create+disarm/complete/block（尽力
   const events = [{ type: 'user/message', data: {} }]
   const agent = agentStub('s-1', events)
   const calls = []
+  // rc.5 形态：create 返回 GoalView（id/revision）；complete(agent, ref) / block(agent, ref, reason) 需要 GoalRef；
+  // get(agent) 返回当前目标（看门狗据此取 ref 并确认目标未被用户改写）
+  let goalView = null
   const goals = {
-    create: (a, spec) => calls.push(['create', a.id, spec.objective, spec.maxGoalRounds]),
+    create: (a, spec) => {
+      calls.push(['create', a.id, spec.objective, spec.maxGoalRounds])
+      goalView = { id: 'goal-1', revision: 1, objective: spec.objective }
+      return goalView
+    },
     disarm: (a) => calls.push(['disarm', a.id]),
-    complete: (a) => calls.push(['complete', a.id]),
-    block: (a, ref) => calls.push(['block', a.id, ref.code])
+    get: (a) => goalView,
+    complete: (a, ref) => { calls.push(['complete', a.id, ref.id, ref.revision]); goalView = null; return { ...ref, phase: 'complete' } },
+    block: (a, ref, reason) => { calls.push(['block', a.id, ref.id, reason.code]); goalView = null; return { ...ref, phase: 'blocked' } }
   }
   const ctx = makeCtx()
   ctx._set('workspaceRegistry', registryStub())
@@ -685,7 +719,7 @@ test('watchdog #126: ctx.goals 联动——create+disarm/complete/block（尽力
   assert.ok(calls.some((c) => c[0] === 'disarm'), 'create 后立即 disarm（防 goal-round-driver 并发）')
   events.push({ type: 'assistant/message', data: {} })
   await watchdog.tickOnce(Date.now() + 1000)
-  assert.ok(calls.some((c) => c[0] === 'complete'), '达成 → goals.complete（GoalBar 联动）')
+  assert.ok(calls.some((c) => c[0] === 'complete' && c[2] === 'goal-1' && c[3] === 1), '达成 → goals.complete(goal, GoalRef)（GoalBar 联动）')
   // exhausted：另建一规则（llm 输出 met:false、maxRounds 1）
   const events3 = [{ type: 'user/message', data: {} }]
   const agent3 = agentStub('s-1', events3)
@@ -696,7 +730,7 @@ test('watchdog #126: ctx.goals 联动——create+disarm/complete/block（尽力
   events3.push({ type: 'assistant/message', data: {} })
   await watchdog.tickOnce(Date.now() + 6000)
   assert.equal(watchdog.getRule(r3.id).state, 'exhausted')
-  assert.ok(calls.some((c) => c[0] === 'block' && c[2] === 'watchdog-exhausted'), '轮满 → goals.block(code)')
+  assert.ok(calls.some((c) => c[0] === 'block' && c[2] === 'goal-1' && c[3] === 'watchdog-exhausted'), '轮满 → goals.block(goal, GoalRef, reason)')
 })
 
 test('watchdog #126: CLI handler 级——session 直指目标/--no-notify/list/status 概要', async () => {
@@ -715,10 +749,11 @@ test('watchdog #126: CLI handler 级——session 直指目标/--no-notify/list/
   assert.ok(ruleId, 'add task 成功并返回 id')
   assert.equal(watchdog.getRule(ruleId).target.sessionId, 's-1')
   // goal --no-notify → notify=false
-  const addGoal = await handlers.watchdog('add goal ws:ws-1 修复崩溃 --rounds 3 --no-notify')
+  const addGoal = await handlers.watchdog('add goal ws:ws-1 修复崩溃 --rounds 3 --no-notify --every')
   const goalId = /已创建目标循环 ([\w-]+)/.exec(addGoal.text)?.[1]
   assert.ok(goalId)
   assert.equal(watchdog.getRule(goalId).goal.notify, false)
+  assert.equal(watchdog.getRule(goalId).goal.mode, 'every', '无值 --every 也必须创建防停摆周期模式')
   // list 输出含规则
   const list = await handlers.watchdog('list')
   assert.ok(list.text.includes(ruleId) && list.text.includes('激活'))
@@ -826,6 +861,11 @@ test('watchdog #128: 任务列表——顺序注入→完成自动下一条→�
   await watchdog.tickOnce(Date.now())
   assert.equal(agent.followups.length, 1, '注入任务一')
   assert.ok(String(agent.followups[0].content[0].text).includes('【看门狗】任务一'), '任务一文本')
+  // 等待上一条完成时手动触发 → 不注入、不假报成功（injected:false + reason:waiting）
+  const waiting = await watchdog.runNow(rule.id)
+  assert.equal(waiting.injected, false, '等待中手动触发不注入')
+  assert.equal(waiting.reason, 'waiting')
+  assert.equal(agent.followups.length, 1, '未重复注入')
   // 对话推进 → tick #2：任务一完成、自动注入任务二（同 tick 链式）
   events.push({ type: 'assistant/message', data: {} })
   await watchdog.tickOnce(Date.now() + 1000)
@@ -988,4 +1028,145 @@ test('watchdog: remedy 回注失败 stall——不推进 lastInjectedAt、guard 
   await watchdog.tickOnce(Date.now() + 4000)
   const streamsAfter = llm.state.calls
   assert.ok(streamsAfter === streamsBefore, '空转修复：注入失败后不再每 tick 复评（' + streamsBefore + '→' + streamsAfter + '）')
+})
+
+test('watchdog rc.5: runStats——今日触发基于完整流水（不受页面 20 条上限影响）+ 类型分布 + ruleName 快照', () => {
+  const dir = mkTmpDir('cortex-wd-stats-')
+  const store = new JsonlStore(dir)
+  const ctx = makeCtx()
+  const svc = { store, models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
+  const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
+  const now = new Date(2026, 11, 15, 10, 0, 0)
+  const today = new Date(2026, 11, 15, 9, 0, 0).toISOString()
+  const yesterday = new Date(2026, 11, 14, 23, 59, 0).toISOString()
+  // 25 条今日 inject + 3 条今日其它类型 + 2 条昨日 inject：旧页面按"最近 20 条"推算只能得到 ≤20
+  for (let i = 0; i < 25; i++) store.append('watchdog_runs', { ruleId: 'r1', ruleName: '规则一', type: 'inject', at: today })
+  for (const type of ['eval', 'complete', 'skip']) store.append('watchdog_runs', { ruleId: 'r1', ruleName: '规则一', type, at: today })
+  for (let i = 0; i < 2; i++) store.append('watchdog_runs', { ruleId: 'r1', type: 'inject', at: yesterday })
+  const stats = watchdog.runStats(now)
+  assert.equal(stats.total, 30, '保留流水总数')
+  assert.equal(stats.todayTriggers, 25, '今日触发=25（本地日历日口径，昨日与 eval/complete/skip 不计）')
+  assert.equal(stats.byType.inject, 27)
+  assert.equal(stats.byType.eval, 1)
+  // 新流水带 ruleName 快照（规则删除/改名后仍可读）
+  const rule = watchdog.addTask({ target: { workspaceId: 'ws-1' }, name: '带名规则', schedule: { afterSeconds: 60, text: 'x' } })
+  const row = watchdog.listRuns(1)[0]
+  assert.equal(row.type, 'created')
+  assert.equal(row.ruleId, rule.id)
+  assert.equal(row.ruleName, '带名规则')
+})
+
+test('watchdog rc.5: UI targets 读取 Session.header/标题投影与快照 header；rules 异步解析路径目标', async () => {
+  const dir = mkTmpDir('cortex-wd-rc5-')
+  const ctx = makeCtx()
+  ctx._set('workspaceRegistry', registryStub())
+  // rc.5 live Session：header.cwd + snapshotEvents/session-title；无 .meta、无 .events
+  const liveSession = {
+    id: 's-1',
+    header: { id: 's-1', cwd: 'C:/wk/one' },
+    get seq() { return 1 },
+    snapshotEvents: () => [{ type: 'session/title', data: { title: '会话一' } }]
+  }
+  ctx._set('sessions', { list: () => [liveSession] })
+  ctx._set('sessionPersistence', {
+    // rc.5 list() 返回 SessionPersistenceSnapshot{header}（旧宿主直接是 SessionHeader）
+    list: async () => [
+      { header: { id: 's-1', cwd: 'C:/wk/one' } }, // 与 live 重复 → 去重
+      { header: { id: 's-old', cwd: 'C:/wk/one' } } // 离线会话 → 应出现在下拉中
+    ]
+  })
+  const svc = new CortexService(ctx, { stateDir: dir, modelsFile: null })
+  const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
+  watchdog.addTask({ target: { workspacePath: 'C:/wk/one' }, name: '路径规则', schedule: { everySeconds: 300, text: 'p' } })
+  const ui = createUiServer(svc, { port: 0, watchdog })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  const port = ui.status()?.port
+  const getJson = (p) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: p }, (res) => {
+      let b = ''
+      res.on('data', (c) => { b += c })
+      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(b) }) } catch (e) { reject(e) } })
+    }).on('error', reject)
+  })
+  try {
+    const targets = await getJson('/api/watchdog/targets')
+    assert.equal(targets.json.ok, true)
+    const live = targets.json.sessions.find((s) => s.id === 's-1')
+    assert.equal(live.title, '会话一', 'live 会话标题经 session/title 事件折叠（Session.header 不带标题）')
+    assert.equal(live.cwd, 'C:/wk/one', 'cwd 从 Session.header 读取（rc.5 无 meta）')
+    assert.ok(targets.json.sessions.some((s) => s.id === 's-old'), '持久化快照 header 被解析（旧实现 h.id 恒 undefined）')
+    assert.equal(targets.json.workspaces[0].sessionCount, 2, '按 header.cwd 归属工作区（含离线会话）')
+    const rules = await getJson('/api/watchdog/rules')
+    assert.equal(rules.json.ok, true)
+    assert.equal(rules.json.rules[0].targetLabel, '工作区一/最新对话', '路径目标经 await resolveByPath 解析（旧实现读到 Promise → 标签退化）')
+  } finally {
+    ui.stop()
+  }
+})
+
+test('watchdog: agents.resume 句柄在 stop 时释放——空闲立即释放，运行中等 whenIdle 不打断', async () => {
+  const { watchdog, ctx } = makeWatchdog()
+  const idleAgent = agentStub('s-idle', [])
+  const runningAgent = agentStub('s-run', [])
+  runningAgent.status = 'running'
+  let resolveIdle = null
+  runningAgent.whenIdle = () => new Promise((resolve) => { resolveIdle = resolve })
+  let disposed = 0
+  // resume 返回 AgentHandle：get 故意返回 null（冷会话），强制走 resume 分支并登记句柄
+  ctx._set('agents', {
+    get: () => null,
+    async resume({ resumeSessionId }) {
+      return { agent: resumeSessionId === 's-idle' ? idleAgent : runningAgent, dispose: async () => { disposed += 1 } }
+    }
+  })
+  const r1 = await watchdog._inject('s-idle', '任务一')
+  const r2 = await watchdog._inject('s-run', '任务二')
+  assert.equal(r1.ok, true)
+  assert.equal(r2.ok, true)
+  assert.equal(watchdog._resumedHandles.size, 2, '两个冷会话各登记一个句柄')
+
+  watchdog.stop()
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(disposed, 1, '空闲会话的句柄在 stop 时立即释放')
+  assert.equal(watchdog._resumedHandles.has('s-idle'), false)
+  assert.equal(watchdog._resumedHandles.has('s-run'), true, '运行中的会话不打断，句柄保留到空闲')
+
+  assert.equal(typeof resolveIdle, 'function', '运行中句柄应等待 whenIdle()')
+  resolveIdle()
+  await new Promise((r) => setTimeout(r, 0))
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(disposed, 2, 'whenIdle 后释放运行中会话句柄')
+  assert.equal(watchdog._resumedHandles.has('s-run'), false, '释放后清表（不残留跟踪）')
+})
+
+test('watchdog: validateRule 拒绝 NaN/非整数数字选项（防死规则/无上限成本循环）', () => {
+  const { watchdog } = makeWatchdog()
+  const target = { workspaceId: 'ws-1' }
+  const sched = (over) => ({ kind: 'schedule', target, schedule: { at: null, afterSeconds: null, everySeconds: null, count: null, ...over } })
+  assert.equal(watchdog.validateRule(sched({ afterSeconds: Number('abc') })).ok, false, 'afterSeconds=NaN 拒绝')
+  assert.equal(watchdog.validateRule(sched({ everySeconds: Number('abc') })).ok, false, 'everySeconds=NaN 拒绝')
+  assert.equal(watchdog.validateRule(sched({ everySeconds: 300.5 })).ok, false, 'everySeconds 非整数拒绝')
+  assert.equal(watchdog.validateRule(sched({ count: Number('abc') })).ok, false, 'count=NaN 拒绝')
+  assert.equal(watchdog.validateRule({ kind: 'goal-loop', target, goal: { objectives: ['x'], maxRounds: Number('abc') } }).ok, false, 'maxRounds=NaN 拒绝')
+  assert.equal(watchdog.validateRule({ kind: 'goal-loop', target, goal: { objectives: ['x'], intervalSeconds: Number('abc') } }).ok, false, 'intervalSeconds=NaN 拒绝')
+  assert.equal(watchdog.validateRule(sched({ everySeconds: 300 })).ok, true, '合法周期规则仍通过')
+})
+
+test('watchdog: _updateRule 用 updatedAt 乐观并发——暂停/删除后的旧快照写回被丢弃', () => {
+  const { watchdog } = makeWatchdog()
+  const mk = () => watchdog.addTask({ target: { workspaceId: 'ws-1' }, schedule: { everySeconds: 300, text: 'x' } })
+  const r1 = mk()
+  const stale1 = watchdog.getRule(r1.id)
+  watchdog.pause(r1.id)
+  assert.equal(watchdog._updateRule({ ...stale1, state: 'done' }), null, '旧快照写入应被丢弃')
+  assert.equal(watchdog.getRule(r1.id).state, 'paused', '暂停状态不得被旧流程覆盖')
+  const r2 = mk()
+  const stale2 = watchdog.getRule(r2.id)
+  watchdog.remove(r2.id)
+  delete stale2.deleted // 模拟旧流程里没有删除标记的快照
+  assert.equal(watchdog._updateRule({ ...stale2, state: 'done' }), null, '已删除规则不得被旧快照复活')
+  const cur = watchdog.getRule(r2.id)
+  assert.equal(cur.deleted, true)
+  assert.notEqual(cur.state, 'done')
 })

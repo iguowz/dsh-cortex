@@ -93,6 +93,9 @@ test('bus：dedupeIntents——同 (探针,动作,任务,节点) 在窗口内不
   assert.equal(dedupeIntents([old], cand, 600000), null)
   // 不同节点 → 不同事实（不得合并）
   assert.equal(dedupeIntents([cand], { ...cand, nodeId: 'n2' }), null)
+  // 既有意图时间损坏（非法/缺失）→ 无法证明已过窗口，保守视为仍在窗口内（原实现跳过→重复建单）
+  const broken = { ...cand, createdAt: 'not-a-date' }
+  assert.equal(dedupeIntents([broken], cand, 600000), broken, '损坏时间应保守去重')
 })
 
 test('bus：sortIntents——优先级优先、同级按时间（稳定可测）', () => {

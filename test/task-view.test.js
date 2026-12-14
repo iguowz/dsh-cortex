@@ -11,7 +11,7 @@ import { CortexService } from '../lib/service.js'
 import { createUiServer } from '../lib/ui-server.js'
 import {
   rasciOf, eisenhowerOf, moscowOf, wsjfOf, nodeTiming, taskTiming,
-  displayTaskStatus, resultSummary, nodeView, inputSummary
+  displayTaskStatus, resultSummary, nodeView, inputSummary, downstreamCountOf
 } from '../lib/engine/task-view.js'
 
 // 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
@@ -75,8 +75,43 @@ test('wsjfOf：零成本下界防除零 + 有界映射', () => {
   const free = wsjfOf({ id: 'T0.1', depth: 1, qualityScore: 0.9, risk: 0.5, status: 'pending' }, [], task)
   assert.ok(Number.isFinite(free.wsjf), '零成本不产生 Infinity')
   assert.ok(free.score >= 0 && free.score <= 100, 'score 有界 [0,100]')
+  // 展示分必须可区分：旧线性映射在零成本下把所有节点都压到 100（实机 T0/T0.1 均 100）
+  const cheapA = wsjfOf({ id: 'A', depth: 1, qualityScore: 0.9, risk: 0.5 }, [att('A', '2026-01-01T00:00:00Z', 10, 0.0001)], task)
+  const cheapB = wsjfOf({ id: 'B', depth: 1, qualityScore: 0.9, risk: 0.5 }, [att('B', '2026-01-01T00:00:00Z', 10, 0.01)], task)
+  assert.ok(cheapA.score < 100, '零成本节点不再顶满 100（对数归一）')
+  assert.ok(cheapA.score > cheapB.score, '越便宜分越高（保持单调）')
   const costly = wsjfOf({ id: 'T0.1', depth: 1, qualityScore: 0.9, risk: 0.5, status: 'pending' }, [att('T0.1', '2026-01-01T00:00:00Z', 10, 10)], task)
   assert.ok(costly.wsjf < free.wsjf, '成本高 → WSJF 低')
+})
+
+test('WSJF 机会分量：下游解锁量替代常量占位（DAG 传递依赖 + 环安全）', () => {
+  // A ← B ← C（B 依赖 A、C 依赖 B）；D 孤立
+  const dag = [
+    { id: 'A', depth: 1, qualityScore: 0.8, risk: 0.3, cost: 0.001, depends_on: [] },
+    { id: 'B', depth: 1, qualityScore: 0.8, risk: 0.3, cost: 0.001, depends_on: ['A'] },
+    { id: 'C', depth: 1, qualityScore: 0.8, risk: 0.3, cost: 0.001, depends_on: ['B'] },
+    { id: 'D', depth: 1, qualityScore: 0.8, risk: 0.3, cost: 0.001, depends_on: [] },
+  ]
+  assert.equal(downstreamCountOf('A', dag), 2, 'A 的传递下游 = B、C')
+  assert.equal(downstreamCountOf('B', dag), 1, 'B 的下游 = C')
+  assert.equal(downstreamCountOf('C', dag), 0, 'C 无下游')
+  assert.equal(downstreamCountOf('D', dag), 0, '孤立节点无下游')
+  assert.equal(downstreamCountOf('Z', dag), 0, '不存在的 id → 0')
+  // 环安全：X↔Y 互依赖不会死循环
+  assert.equal(downstreamCountOf('X', [{ id: 'X', depends_on: ['Y'] }, { id: 'Y', depends_on: ['X'] }]), 1)
+  // 同价值/同风险/同成本下，有下游解锁的节点 WSJF 更高（旧实现恒等——机会是常量）
+  const a = wsjfOf(dag[0], [], task, dag)
+  const c = wsjfOf(dag[2], [], task, dag)
+  const d = wsjfOf(dag[3], [], task, dag)
+  assert.ok(a.wsjf > c.wsjf && a.wsjf > d.wsjf, '解锁更多的节点排序更靠前')
+  assert.equal(d.wsjf, c.wsjf, '无下游节点与末端节点机会分一致')
+  // 不传节点表（旧调用）→ 机会分保持中性 0.5，与历史口径完全一致
+  const legacy = wsjfOf(dag[0], [], task)
+  const neutral = wsjfOf(dag[2], [], task)
+  assert.equal(legacy.wsjf, neutral.wsjf, '缺省不传 nodes 时行为不变（向后兼容）')
+  // nodeView 透传整任务节点表后，卡片中的 WSJF 与直接计算一致
+  const view = nodeView(dag[0], [], task, dag)
+  assert.equal(view.wsjf.wsjf, a.wsjf, 'nodeView 应把整任务节点表传给 WSJF')
 })
 
 test('nodeTiming：由 attempts 反推 startedAt≈createdAt−latencyMs', () => {

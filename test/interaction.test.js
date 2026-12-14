@@ -46,13 +46,13 @@ test('interaction: 派生字段/默认优先级/选项/建议动作（六类）'
   assert.ok(approval.question.includes('是否批准「解除否决」'), `问题应含动作中文措辞且不重复"批准"（实际 ${approval.question}）`)
   assert.deepEqual(approval.options.map((o) => o.id), ['approve', 'reject'])
   assert.ok(approval.suggestedAction.includes('approve'))
-  assert.equal(approval.dedupeKey, 'approval|t1|T0.1|int-1')
+  assert.equal(approval.dedupeKey, 'approval|t1|T0.1|int-1|-', 'probeId 缺省仍占位（键结构稳定）')
   // 否决确认：P1 + 解除/维持两选项；问题带部门名与节点
   const veto = interactionOf(INTERACTION_KINDS.VETO_CONFIRM, { taskId: 't1', nodeId: 'T0.2', probeId: 'security', probeName: '安全', detail: '必查证据缺失' })
   assert.equal(veto.priority, 'P1')
   assert.ok(veto.question.includes('安全') && veto.question.includes('T0.2') && veto.question.includes('必查证据缺失'))
   assert.deepEqual(veto.options.map((o) => o.id), ['lift', 'keep'])
-  assert.equal(veto.dedupeKey, 'veto-confirm|t1|T0.2|-')
+  assert.equal(veto.dedupeKey, 'veto-confirm|t1|T0.2|-|security', 'probeId 进键：不同探针同类介入不合并')
   // 其余四类默认 P2，且都有选项与建议动作（人必须能"照抄"回答）
   for (const kind of [INTERACTION_KINDS.ARBITRATION, INTERACTION_KINDS.HUMAN_REVIEW, INTERACTION_KINDS.ESCALATION, INTERACTION_KINDS.BUDGET]) {
     const row = interactionOf(kind, { taskId: 't1', nodeId: 'T0.3', probeId: 'security', probeName: '安全', detail: 'd' })
@@ -82,6 +82,14 @@ test('interaction: 去重（窗口内静默 / 窗口外重新提醒 / 异键不�
   assert.equal(dedupeInteraction([base], other, DEFAULT_INTERACTION_WINDOW_MS).existing, null)
   // 已关闭的行不参与去重（同一节点二次否决应能再次问人）
   assert.equal(dedupeInteraction([{ ...base, status: 'resolved' }], again, DEFAULT_INTERACTION_WINDOW_MS).existing, null)
+  // 不同探针对同一节点/请求的同类介入必须分开（旧 dedupeKey 缺 probeId 会合并丢事实）
+  const sec = interactionOf(INTERACTION_KINDS.VETO_CONFIRM, { taskId: 't1', nodeId: 'T0.1', probeId: 'security', at: '2026-01-01T00:00:00.000Z' })
+  const qual = interactionOf(INTERACTION_KINDS.VETO_CONFIRM, { taskId: 't1', nodeId: 'T0.1', probeId: 'quality', at: '2026-01-01T00:00:00.000Z' })
+  assert.notEqual(sec.dedupeKey, qual.dedupeKey, 'probeId 必须进去重键')
+  assert.equal(dedupeInteraction([sec], qual, DEFAULT_INTERACTION_WINDOW_MS).existing, null, '不同探针不合并')
+  // 候选 raisedAt 损坏时回退当前时间（旧实现 now=NaN → stale 恒 false，陈旧未结永不再提醒）
+  const badNow = interactionOf(INTERACTION_KINDS.VETO_CONFIRM, { taskId: 't1', nodeId: 'T0.1', at: 'not-a-date' })
+  assert.equal(dedupeInteraction([base], badNow, 10 * 60 * 1000).renudge, true, '损坏时间仍应识别出陈旧提醒')
 })
 
 test('interaction: 视图与统计（一行人话 / 选项投影 / 未送达计数）', () => {
@@ -182,7 +190,7 @@ test('interaction: 登记 → 去重 → 注入唤起 → 认领/关闭（含账
 
   // 窗口外（把 seenAt 推到过去）→ 允许重新提醒，hits 累加（久未处理/首次投递失败不永久静默）
   svc.store.append('interactions', { ...stored, seenAt: new Date(Date.now() - 3600 * 1000).toISOString() })
-  const r3 = svc.requireInteraction(INTERACTION_KINDS.VETO_CONFIRM, { taskId: s.taskId, nodeId: 'T0.1' })
+  const r3 = svc.requireInteraction(INTERACTION_KINDS.VETO_CONFIRM, { taskId: s.taskId, nodeId: 'T0.1', probeId: 'security', probeName: '安全' })
   assert.equal(r3.renudge, true)
   assert.equal(r3.interaction.hits, 2)
   await svc.flushInteractions()

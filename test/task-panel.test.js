@@ -41,10 +41,10 @@ function makeDocument() {
 }
 
 /** 加载客户端 bundle（捕获 factory → 应用 → 取面板组件）；t.after 保证清理定时器。 */
-function loadBundle(t) {
+function loadBundle(t, opts = {}) {
   const code = fs.readFileSync(new URL('../app-pkg/client.js', import.meta.url), 'utf8')
   let captured = null
-  new Function('window', 'document', code)({ __ModuleLoader__: { load: (reg) => { captured = reg } } }, makeDocument())
+  new Function('window', 'document', code)({ __ModuleLoader__: { load: (reg) => { captured = reg } }, ...(opts.window ?? {}) }, makeDocument())
   assert.ok(captured, '__ModuleLoader__.load 被调用')
   const hooks = makeHooks()
   // 无论断言是否失败都要清掉 setInterval，否则测试进程不退出（此前超时的根因）
@@ -58,11 +58,11 @@ function loadBundle(t) {
   exps.apply({
     slots: { inject: (_n, cb) => cb(), register: (o, c) => { slots.push({ o, c }); return o } },
     effect: (fn) => fn(),
-    locale: { register: () => {}, bind: () => (k) => k }
+    locale: { register: () => {}, bind: opts.bind ?? (() => (k) => k) }
   })
   const panel = slots.find((s) => s.o.id === 'cortex-tasks')
   assert.ok(panel, 'conversation.view 槽（cortex-tasks）已注册')
-  return { TasksView: panel.c, hooks }
+  return { TasksView: panel.c, hooks, slots }
 }
 
 function walk(node, out = { texts: [], classes: [] }) {
@@ -89,6 +89,21 @@ function all(node, pred, out = []) {
   return out
 }
 const flat = (node) => walk(node).texts.join('\u0001')
+
+test('client: t() 通过 apply(ctx) 绑定 locale——英文标签真实生效（不再 ReferenceError 回退中文）', (t) => {
+  const en = { 'tasks.title': 'Tasks', 'settings.title': 'Settings' }
+  const { slots } = loadBundle(t, { bind: () => (key) => en[key] ?? key })
+  assert.equal(slots.find((s) => s.o.id === 'cortex-tasks').o.label(), 'Tasks', '任务面板 label 走英文词典')
+  assert.equal(slots.find((s) => s.o.id === 'cortex').o.label(), 'Settings', '设置 section label 走英文词典')
+})
+
+test('client: 控制台端口来自宿主注入的 __CORTEX_CFG__（不再硬编码 8788）', (t) => {
+  const { slots } = loadBundle(t, { window: { __CORTEX_CFG__: { uiPort: 8799 } } })
+  const tab = slots.find((s) => s.o.id === 'cortex-tasks')
+  assert.equal(tab.o.inject('s1').baseUrl, 'http://127.0.0.1:8799', '任务面板 baseUrl 使用注入端口')
+  const zero = loadBundle(t, { window: { __CORTEX_CFG__: { uiPort: 0 } } })
+  assert.equal(zero.slots.find((s) => s.o.id === 'cortex-tasks').o.inject('s1').baseUrl, 'http://127.0.0.1:8788', 'uiPort=0/缺失回退默认 8788')
+})
 
 function payload() {
   const node = (o) => Object.assign({

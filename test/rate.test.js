@@ -152,6 +152,7 @@ test('rate: refreshNow 强制拉取并落库（CLI 用）', async () => {
   const svc = createRateService(stateDir, { fetcher: async () => ({ rate: 7.28, source: 'er-api', date: todayKey() }) })
   const rec = await svc.refreshNow()
   assert.equal(rec.rate, 7.28)
+  assert.equal(rec.todayAttempts, 0, '手动强制刷新不计入每日自动尝试次数')
   assert.equal(readRate(stateDir).rate, 7.28)
   await assert.rejects(() => createRateService(dir(), { fetcher: async () => { throw new Error('x') } }).refreshNow(), /x/)
 })
@@ -224,4 +225,11 @@ test('rate: fetchUsdCnyWeb——web 返回非法 rate 走下一源', async () =>
   const r = await fetchUsdCnyWeb(web, { timeoutMs: 100 })
   assert.equal(r.rate, 7.3)
   assert.ok(n >= 2, '非法源应换下一源')
+})
+
+test('rate: 源日期为空/非法时回退当日键（成功数据不被误判为未落库）', async () => {
+  const web = { fetch: async () => ({ status: 200, text: async () => JSON.stringify({ rates: { CNY: 7.33 } }) }) }
+  const r = await fetchUsdCnyWeb(web, { timeoutMs: 100 })
+  assert.equal(r.rate, 7.33)
+  assert.equal(r.date, todayKey(), 'exchangerate-api 等无 date 时以当日键落库')
 })

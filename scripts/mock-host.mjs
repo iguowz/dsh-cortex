@@ -169,10 +169,13 @@ export function makeMockHost(options = {}) {
     }
   }
 
+  // 0.2.x 子代理接缝：startActivation({provider,label,request,signal,delivery}) →
+  // {childId, result, dispose}；旧的一次性 start('spawn', spec) 已移除，故 mock 也按新接缝模拟
+  // （调用方经 lib/engine/subagent-bridge.js 访问，spec.request 即旧 spec 的载荷）。
   const subagents = {
-    async start(kind, spec) {
-      const prompt = (spec?.prompt ?? []).map((b) => b?.text ?? '').join('')
-      calls.spawn.push({ kind, prompt, spec })
+    async startActivation(spec) {
+      const prompt = (spec?.request?.prompt ?? []).map((b) => b?.text ?? '').join('')
+      calls.spawn.push({ kind: spec?.provider ?? 'spawn', prompt, spec: spec?.request ?? {}, label: spec?.label })
       const shape = options.subagent ?? 'ok'
       const output = shape === 'error'
         ? []
@@ -180,12 +183,14 @@ export function makeMockHost(options = {}) {
           ? [{ type: 'text', text: '' }]
           : [{ type: 'text', text: respond(prompt) }]
       return {
-        id: 'mock-run',
+        childId: 'mock-run',
         result: Promise.resolve({ stopReason: shape === 'error' ? 'error' : 'completed', output, diagnostic: shape === 'error' ? 'mock subagent error' : null }),
-        dispose: async () => {},
-        localAgent: { session: { events: [{ type: 'assistant/message', data: { usage } }] } }
+        dispose: async () => {}
       }
-    }
+    },
+    // 0.2.x continuable 续轮/精确释放（旧 followup/drainContinuableChildren 已移除）
+    async sendMessage() { return 'mock-message' },
+    async drainChildren() {}
   }
 
   const registeredTools = []
@@ -195,7 +200,10 @@ export function makeMockHost(options = {}) {
     get(name) {
       if (name === 'llm') return llm
       if (name === 'subagents') return subagents
-      if (name === 'tools') return { schemas: () => registeredTools }
+      // DSH 0.3 移除了 schemas()：同时提供 getAll()（root 条目）与旧 schemas()，兼容层两者都能读
+      if (name === 'tools') return { schemas: () => registeredTools, getAll: () => registeredTools }
+      // live Agent 读面：桥接层用它取子会话 session（用量/投影采集与旧 localAgent.session 等价）
+      if (name === 'agents') return { get: () => ({ status: 'idle', session: { events: [{ type: 'assistant/message', data: { usage } }] } }) }
       return undefined
     }
   }

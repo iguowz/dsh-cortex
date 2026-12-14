@@ -49,9 +49,13 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 - **质量与路由深度**：Gate3.5 红队复核、各维度能力画像（`dims_profile`，EMA，评测与生产 Gate2/评审双路回写）、**漂移监控**（自动路由降权）、性价比 + Pareto 前沿、静态基准重置、生效价覆盖（三级优先级）、L1/L2/L3 缓存、`type:"compute"` 引擎确定性统计、**L0 确定性工具库**（运行时生成 + 沙箱校验后入库）。
 - **可维护性**：抽出 `lib/engine/util.js` 收敛 9 组重复实现；浏览器 bundle 的界面文案集中到一份词典（回归用例禁止 bundle 内写死中文）；带证据清理死导出/死样式/无用脚本。
 
+- **控制台时间维度与拟态图表**：趋势图支持 **全部 / 24h / 7d / 30d**；跨度 > 7 天自动切「天桶」（30d 不再被 720 个点挤成实线），事件流与图表**共用同一时间窗口**（不存在"图是 7d、时间线是一个月"的两套口径）；视觉改为拟态（neumorphism，`--nm-*` 阴影变量亮/暗各一套：卡片凸起、图表画布内凹、胶囊按钮）+ 四档水平网格 + 线下渐变面积。
+
 ## 安装与自动启用
 
 `dsh plugin` 是受支持的方式：它把本包安装到 profile，且因为本包声明了 `dsh.bundle.patch`（=`cordis.patch.yml`），会被**自动追加到 `dsh.profile.bundles`**——下次启动即生效，无需手动编辑任何 profile 文件。
+
+**兼容性**：本版本（v0.4.0）面向 **DSH 0.2.2 – 0.3.0**（`engines.dsh: ">=0.2.2-rc.1 <0.4.0-0"`，已在 **0.2.2-rc.5** 与 **0.3.0-rc.2** 实机核验）：0.2.2 起插件受**兼容门**校验（有 `engines.dsh` 时它单独裁决，否则逐条比对 `@deepseek-ai/dsh-*` peer），旧版 peer 声明会被启动时**跳过装载**（控制台不监听、工具全缺席）。宿主接缝两代差异统一收敛在兼容层：`lib/engine/subagent-bridge.js`（`startActivation` 请求字段 rc.5 平铺 + 旧宿主嵌套 request；`sendMessage`；按 `activation.dispose()` 精确释放，不再使用会误杀同父子代理的整树 `drainDescendants`）与 `lib/engine/dsh-compat.js`（0.2.2-rc.5：`Session.events` → `snapshotEvents()/seq`、`sessionPersistence.inspect` → `stat/open('read')`、`agents.resume` 返回 `AgentHandle`、`resolveByPath` 返回 Promise、`goals.complete/block` 需 `GoalRef`、TokenUsage 字段归一化、`Session.header` 取代 `meta`、标题从 `sessionTitle`/日志投影读取；0.3.0：`ctx.tools.schemas()` 移除 → `getAll(scope)`（PTC root 只列 `run_code`，program bindings 不可枚举时执行器保留静态白名单/静态 deny）、注册会话状态迁入 `ctx.sessionData` → 用量读取优先 `session.readonlyView().getState('tokenUsage')`，旧 `sessionProjections.stateOf` 回退）。
 
 **从 npm 安装（已发布）：**
 
@@ -134,7 +138,7 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 ### 3. 控制台 REST（127.0.0.1:8788）
 
 ```
-GET  /api/overview · /api/timeline?hours=all|24|168 · /api/rate · /api/models
+GET  /api/overview · /api/timeline?hours=all|24|168|720（6–8760h；跨度 > 7 天自动按天聚合，响应带 bucket=hour|day）· /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
      /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events（SSE 实时）
      /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
@@ -195,7 +199,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 | 维度 | 支持 |
 |---|---|
 | 输入 | 文本、文件（read/glob/grep）、**图片**（read_image / MCP 浏览器）、URL（web_search/web_fetch，只读）——另支持 **base64 图片**（`data:image/...;base64` 或 `{image_base64, mime}`）自动解码落盘给执行器 |
-| 工具（agent 模式） | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`**（只读，缺省；`executorExtraTools` 可覆写）+ **`mcp__*`**（任意已配 MCP——如 Playwright 截图）+ `skill` + 业务插件前缀（缺省 `tssdp_`） |
+| 工具（agent 模式） | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`**（只读，缺省；`executorExtraTools` 可覆写）+ **`mcp__*`**（任意已配 MCP——如 Playwright 截图）+ `skill` + 业务插件前缀（缺省 `tssdp_`）；由随包 `cortex-readonly` DSH agent preset **硬隔离**（无 write/edit/shell/子代理）——`executorAgentPreset` 可覆写（`null` 继承父会话 composition，或自定义 preset id） |
 | 媒体策略 | `mediaPolicy`：`auto`（缺省——媒体输入强制 agent 模式+契约）/ `reject`（明确快速失败+诊断）/ `pass_through`（交给 MCP） |
 | 输出 | 结构化 JSON + **可选顶层 `artifacts` [{path, mime}]**——引擎校验存在性与魔数（png/jpeg/webp/gif/mp4/mp3/wav/pdf）；非法 → 节点 failed 且留痕 |
 | 默认拒绝 | 写文件/执行（`write`/`edit`/`pwsh`/`bash`/`run_code`）与二次编排（`subagent`/`workflow`/`cortex_*` 等）——产物类任务可用节点级 `tool_allow` 显式换入白名单 |
@@ -217,7 +221,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 ## 开发与测试
 
 ```bash
-npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——512 个
+npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——576 个
 node scripts/mock-flow-scenario.mjs        # **Mock 完整流程场景矩阵**（成功/失败/修正/恢复/治理/介入/部门×标准同构，9/9，零模型调用）
 node scripts/org-scenario.mjs              # 部门探针与治理场景矩阵（含任务级组织模式，17/17，零模型调用）
 node scripts/phase3-scenario.mjs           # 阶段三场景矩阵（队列/控制/协议/自优化，6/6，零模型调用）
@@ -226,6 +230,7 @@ node tools/verify-post-restart.mjs         # 重启后自检（8 项：含 JSONL
 node tools/verify-live.mjs [baseUrl]       # **实时实例自检**（35 项，只读零模型调用）：页面标记（已下线 UI 不出现、新 UI 存在）+ 组织/介入/任务/控制/协议/自优化/总览 + 路由权重数据面与页面渲染 + **控制台语言跟随（/api/lang + 首屏标记）** + 任务级模式字段
 node scripts/verify-server.mjs             # 隔离控制台（缺省**临时状态目录**、退出即删；要看真实数据需显式传 CORTEX_VERIFY_STATE_DIR）
 node tools/smoke-ui.mjs                    # 页面脚本语法 + SSE + 模型启停
+node tools/continuable-smoke.mjs           # 宿主内嵌辅助（runContinuableSmoke(ctx,{parent})，非独立 CLI）——当前 DSH 接缝下的 startActivation → sendMessage → 释放
 ```
 
 **版本与发布**：版本取自 `package.json`；升版本（如 `npm version patch`）并推送到 `main`，在测试通过后会自动创建带版本信息的注解标签 `v<version>`、基于 git log 生成 GitHub Release，并发布到 npm；标签推送不再二次触发 CI（无重复执行）。
@@ -239,7 +244,9 @@ lib/index.js       插件入口（name/inject/apply + 生命周期、语言跟�
 lib/service.js     CortexService 门面（工具背后高层操作）
 lib/tools.js       14 个智能体工具
 lib/cli.js         /cortex 命令组
-lib/ui-server.js   本地 Web 控制台（127.0.0.1:8788）+ 看门狗管理页
+lib/ui-server.js   本地 Web 控制台（127.0.0.1:8788，拟态图表/时间维度/SSE 实时）+ 看门狗管理页
+lib/engine/subagent-bridge.js  DSH 子代理接缝适配（0.2.x/0.3 startActivation/sendMessage/activation.dispose ↔ 引擎"一次性/continuable"语义；请求字段平铺）
+lib/engine/dsh-compat.js       DSH 宿主接缝兼容层（Session 事件/用量状态与字段/工具名枚举/工作区异步解析/resume 句柄/GoalRef/持久化读取/会话标题）
 lib/locale.js      控制台语言桥（DSH 通用设置的 locale；读设置服务或 settings.yaml，写走官方设置服务）
 lib/watchdog.js    跨工作区定时任务注入 + 目标循环干预（remedy）
 lib/watchdog-cli.js /cortex watchdog 命令处理器
@@ -262,4 +269,3 @@ tools/             验证/开发脚本
 ## 许可证
 
 MIT
-
