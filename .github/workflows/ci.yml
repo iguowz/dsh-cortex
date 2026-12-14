@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,11 +36,11 @@ jobs:
       - name: Run tests
         run: npm test
 
-  # 版本发布：仅 main 分支推送、且测试通过后执行（不再监听 tag，避免标签触发重复 CI）。
+  # 版本发布：仅 main 分支（推送或 workflow_dispatch）、且测试通过后执行（不再监听 tag，避免标签触发重复 CI）。
   # 流程：读版本 → 从 git log 生成 release notes → 打带版本信息的注解标签 v<version>
-  #      → 创建 GitHub Release（notes 来自 git log）→ 发布 npm。
+  #      → 创建 GitHub Release（notes 来自 git log）→ npm 上无此版本才发布。
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -135,8 +136,22 @@ jobs:
           name: dsh-cortex v${{ steps.version.outputs.version }}
           body_path: notes.md
 
+      - name: Check whether this version is already on npm
+        id: npmcheck
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # 已发布过（例如标签与 Release 已建但上次发布失败）则跳过，避免重复发布同一版本
+          if npm view "dsh-cortex@$VERSION" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "dsh-cortex@$VERSION already on npm — skipping publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "dsh-cortex@$VERSION not on npm — will publish"
+          fi
+
       - name: Publish to npm
-        if: steps.tag.outputs.created == 'true'
+        if: steps.npmcheck.outputs.exists == 'false'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
