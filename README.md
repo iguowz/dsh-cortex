@@ -224,7 +224,7 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 ## Development
 
 ```bash
-npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 576 tests
+npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 603 tests
 node scripts/mock-flow-scenario.mjs  # **mocked end-to-end scenario matrix** (success/failure/repair/recovery/governance/interaction/dept-vs-standard parity, 9/9, zero model calls)
 node scripts/org-scenario.mjs        # department probes & governance scenario matrix (incl. per-task organization mode, 17/17, zero model calls)
 node scripts/phase3-scenario.mjs     # phase-3 scenario matrix (queue/control/protocols/self-tune, 6/6, zero model calls)

@@ -221,7 +221,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 ## 开发与测试
 
 ```bash
-npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——576 个
+npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——603 个
 node scripts/mock-flow-scenario.mjs        # **Mock 完整流程场景矩阵**（成功/失败/修正/恢复/治理/介入/部门×标准同构，9/9，零模型调用）
 node scripts/org-scenario.mjs              # 部门探针与治理场景矩阵（含任务级组织模式，17/17，零模型调用）
 node scripts/phase3-scenario.mjs           # 阶段三场景矩阵（队列/控制/协议/自优化，6/6，零模型调用）

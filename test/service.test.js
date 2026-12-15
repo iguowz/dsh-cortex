@@ -413,6 +413,7 @@ test('service: 策略沉淀后重载（新实例）→ matchStrategy 不抛错�
   }, parent)
   svc1.store.append('nodes', { id: 'T0', taskId: started.taskId, parentId: null, path: 'T0', depth: 0, type: 'planning', status: 'decomposed', taskType: 'struct_output', capabilities: ['structured_extraction'], output_schema: null })
   svc1.store.append('nodes', { id: 'T0.1', taskId: started.taskId, parentId: 'T0', path: 'T0.1', depth: 1, type: 'executor', status: 'complete', taskType: 'struct_output', capabilities: ['structured_extraction'], output_schema: null, finalModel: 'Qwen3.8-9B-GGUF' })
+  svc1.store.update('tasks', { ...svc1.store.get('tasks', started.taskId), status: 'succeeded' })
   svc1.settlePolicy({ task_id: started.taskId, parent })
   // 2) 重载（新实例 = 模拟重启）：从磁盘读策略 —— 此前 vector 含 Set 序列化为 {} 导致匹配抛"object is not iterable"
   const svc2 = new CortexService(makeContext(), { stateDir: dir, modelsFile: cfg })
@@ -3182,9 +3183,9 @@ test('service: 路由样本记录 + 权重应用/回滚/模式隔离', async () 
   // 缓存命中的节点不产生样本（无真实调用）
   svc.store.append('nodes', { id: 'T0.2', taskId: 't1', parentId: 'T0', type: 'executor', status: 'complete', taskType: 'stats' })
   svc.store.append('attempts', { id: 'a2', taskId: 't1', nodeId: 'T0.2', model: 'deepseek-v4-flash', status: 'complete', fromCache: true })
-  const n2 = svc.recordRoutingSamples(svc.store.get('tasks', 't1'), svc.store.taskNodes('t1'), svc.store.query('attempts', (a) => a.taskId === 't1'))
-  assert.equal(n2, 1, '仅真实执行节点产出（缓存节点被剔除）')
-  assert.equal(svc.store.load('routing_samples').length, 2)
+  const n2 = svc.recordRoutingSamples(svc.store.get('tasks', 't1'), svc.store.taskNodes('t1').filter((n) => n.id === 'T0.2'), svc.store.query('attempts', (a) => a.taskId === 't1'))
+  assert.equal(n2, 0, '仅真实执行节点产出（缓存节点被剔除）')
+  assert.equal(svc.store.load('routing_samples').length, 1, '同 taskId+nodeId 不重复采样')
   // 权重应用/回滚：首次无 prev；再次应用 prev=上一版；rollback 恢复
   assert.throws(() => svc.setRoutingWeights('balanced', { q: 'x' }), /非法/, '非法权重拒绝')
   const app1 = svc.setRoutingWeights('balanced', { q: 0.6, s: 0.4, r: 0.1, c: 0.3, l: 0.2, f: 0.05 }, 'test')
@@ -4454,4 +4455,421 @@ test('locale: ctx.profileContext.patchPath 优先于 DSH_PROFILE 默认 profile�
   const locale = new LocalePreference(ctx, { homeDir: dir })
   assert.equal(locale.settingsFiles[0], patch, '真实 profile patch 排第一')
   assert.equal(locale.effective(), 'en', '读出非 web profile 的语言')
+})
+
+test('service: max-tokens 自动拆解子任务并执行聚合（父节点不由 replaced 覆盖聚合结果）', async () => {
+  const dir = mkTmpDir('cortex-overflow-split-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '输出上限自动拆分', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  const taskId = started.taskId
+  svc.decompose({ task_id: taskId, parent_id: 'T0', children: [{ goal: '大输出子任务', task_type: 'general', capability: ['general'] }] })
+  const failing = svc.store.getNode(taskId, 'T0.1')
+  svc.store.update('nodes', { ...failing, status: 'failed', failureType: 'CONTEXT_FAILURE', failureReason: 'finish: max-tokens' })
+  svc.store.append('attempts', { id: 'att-max-1', taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'max-tokens', failureType: 'CONTEXT_FAILURE', reason: 'finish: max-tokens', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  let decomposeArgs = null
+  let executeTreeCalls = 0
+  const realDecompose = svc.decompose.bind(svc)
+  svc.decompose = async (args) => {
+    decomposeArgs = args
+    // 用真实 decompose 建子树，只替代 planAgent 的模型调用，验证拆解后的父规划容器/子节点真实存在。
+    const made = realDecompose({ task_id: args.task_id, parent_id: args.parent_id, children: [{ goal: '更小 A', task_type: 'general', capability: ['general'] }, { goal: '更小 B', task_type: 'general', capability: ['general'] }], parent: args.parent })
+    return { ...made, planner: 'stub-planner' }
+  }
+  svc.executeTree = async (taskId2) => {
+    executeTreeCalls += 1
+    const kids = svc.store.children(taskId2, 'T0.1')
+    for (const k of kids) svc.store.update('nodes', { ...k, status: 'complete', resultValue: { part: k.id } })
+    const p = svc.store.getNode(taskId2, 'T0.1')
+    svc.store.update('nodes', { ...p, status: 'complete', resultValue: { merged: kids.map((k) => k.id) } })
+    return { taskId: taskId2, results: kids.map((k) => ({ nodeId: k.id, status: 'complete' })).concat([{ nodeId: 'T0.1', status: 'complete' }]), stop: { code: 'DONE' }, recursive: true }
+  }
+  const r = await svc.recover({ task_id: taskId, node_id: 'T0.1' }, parent)
+  assert.equal(decomposeArgs?.auto, true, '必须自动走 planAgent 拆解')
+  assert.equal(decomposeArgs?.cause, 'max-tokens')
+  assert.equal(executeTreeCalls, 1, '拆解后必须自动执行子树')
+  assert.equal(r.action, 'decompose')
+  assert.equal(r.succeeded, true)
+  assert.equal(r.autoSplit?.planner, 'stub-planner')
+  assert.deepEqual(r.autoSplit?.childIds, ['T0.1.1', 'T0.1.2'])
+  const node = svc.store.getNode(taskId, 'T0.1')
+  assert.equal(node.status, 'complete', '执行聚合后父节点为 complete，不得被旧 replaced 覆盖')
+  assert.deepEqual(node.resultValue, { merged: ['T0.1.1', 'T0.1.2'] }, '父节点保留聚合结果')
+  assert.equal(node.recoveryAction, 'decompose')
+})
+
+test('service: max-tokens 拆解失败保持 failed（不写 replaced、不伪造成功）', async () => {
+  const dir = mkTmpDir('cortex-overflow-fail-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '输出上限拆解失败', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  const taskId = started.taskId
+  svc.decompose({ task_id: taskId, parent_id: 'T0', children: [{ goal: '大输出子任务', task_type: 'general', capability: ['general'] }] })
+  const failing = svc.store.getNode(taskId, 'T0.1')
+  svc.store.update('nodes', { ...failing, status: 'failed', failureType: 'CONTEXT_FAILURE', failureReason: 'finish: max-tokens' })
+  svc.store.append('attempts', { id: 'att-max-2', taskId, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'max-tokens', failureType: 'CONTEXT_FAILURE', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  svc.decompose = async () => { throw new Error('plan-agent: 规划输出 token 上限') }
+  let executedTree = false
+  svc.executeTree = async () => { executedTree = true; return { results: [] } }
+  const r = await svc.recover({ task_id: taskId, node_id: 'T0.1' }, parent)
+  assert.equal(r.action, 'escalate', 'planner 失败应升级 ESCALATE，不再返回 decompose 静默终结')
+  assert.equal(r.succeeded, false, 'planner 失败不能报成功')
+  assert.equal(executedTree, false, '没有子任务可执行时不得调用 executeTree')
+  assert.ok(svc.store.query('interactions', (i) => i.taskId === taskId).length >= 1, 'planner 失败应建人工/升级交互')
+  const node = svc.store.getNode(taskId, 'T0.1')
+  assert.equal(node.status, 'failed', '保持 failed（不是 replaced）')
+  assert.equal(node.failureType, 'CONTEXT_FAILURE')
+  assert.match(node.failureReason, /plan-agent: 规划输出 token 上限/)
+})
+
+test('service: executeTree 本轮发现 max-tokens 失败 → 自动拆解后下一轮执行子任务并聚合（递归环）', async () => {
+  const dir = mkTmpDir('cortex-overflow-tree-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'executeTree 自动拆解', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, parent)
+  const taskId = started.taskId
+  svc.decompose({ task_id: taskId, parent_id: 'T0', children: [{ goal: '大输出子任务', task_type: 'general', capability: ['general'] }] })
+  const realDecompose = svc.decompose.bind(svc)
+  let splitCalls = 0
+  svc.splitOverflowIntoSubtasks = async (task, node) => {
+    splitCalls += 1
+    const made = realDecompose({ task_id: task.id, parent_id: node.id, children: [{ goal: '小 A', task_type: 'general', capability: ['general'] }, { goal: '小 B', task_type: 'general', capability: ['general'] }], parent: null })
+    return { ok: true, plan: { planner: 'stub' }, childIds: made.created.map((c) => c.id) }
+  }
+  svc.routeNodeOne = () => ({ decision: { chosen: 'stub-model' }, ranked: [] })
+  const calls = []
+  svc.executeOneNode = async (task, node) => {
+    calls.push(node.id)
+    if (node.id === 'T0.1') {
+      const cur = svc.store.getNode(task.id, node.id)
+      svc.store.update('nodes', { ...cur, status: 'failed', failureType: 'CONTEXT_FAILURE', failureReason: 'finish: max-tokens' })
+      svc.store.append('attempts', { id: 'att-tree-max', taskId: task.id, nodeId: node.id, model: 'stub-model', tier: 'L1', status: 'failed', stopReason: 'max-tokens', failureType: 'CONTEXT_FAILURE', cost: 0, multi: false, repeat: false, voteIndex: 0 })
+      return { nodeId: node.id, status: 'failed', cost: 0, usage: { input: 0, output: 0, cached: 0 }, latencyMs: 1 }
+    }
+    const cur = svc.store.getNode(task.id, node.id)
+    svc.store.update('nodes', { ...cur, status: 'complete', resultValue: { part: node.id } })
+    return { nodeId: node.id, status: 'complete', cost: 0, usage: { input: 0, output: 0, cached: 0 }, latencyMs: 1 }
+  }
+  const out = await svc.executeTree(taskId, null, {})
+  assert.equal(splitCalls, 1, '本轮失败 CONTEXT 节点应自动调用拆解一次')
+  assert.ok(calls.includes('T0.1.1') && calls.includes('T0.1.2'), '拆解后下一轮应实际执行新子节点')
+  assert.equal(calls.filter((id) => id === 'T0.1').length, 1, '失败父节点不得原地重复执行')
+  const p = svc.store.getNode(taskId, 'T0.1')
+  assert.equal(p.status, 'complete', '全部子任务成功 → 聚合父节点 complete')
+  assert.equal(p.type, 'planning')
+  assert.ok(Array.isArray(p.resultValue?.merged) ? p.resultValue.merged.length === 2 : JSON.stringify(p.resultValue).includes('T0.1.1'), '父节点应有聚合结果')
+  assert.ok(out.recursive === true)
+})
+
+test('service: max-tokens 拆解 planner prompt 带失败节点上下文，且强制 2–6 个更小任务', async () => {
+  const dir = mkTmpDir('cortex-overflow-plan-')
+  const svc = new CortexService(makeContext(), { stateDir: dir, modelsFile: null })
+  const llm = fakeLlm([JSON.stringify({ children: [
+    { goal: '上半部分', task_type: 'general', capability: ['general'] },
+    { goal: '下半部分', task_type: 'general', capability: ['general'] }
+  ] })])
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const started = await svc.startTask({ goal: '原任务', input: '原始输入', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const taskId = started.taskId
+  const root = svc.store.getNode(taskId, 'T0')
+  svc.store.update('nodes', { ...root, goal: '被拆大节点', input: '节点自己的输入', input_refs: ['docs/spec.md'], execution_mode: 'agent' })
+  const plan = await svc.planAutomatically(taskId, 'T0', svc.store.get('tasks', taskId), svc.store.getNode(taskId, 'T0'), null, 'max-tokens')
+  const prompt = llm.calls[0]?.messages?.[0]?.content?.[0]?.text ?? ''
+  assert.match(prompt, /Target node goal: 被拆大节点/, '拆解必须针对失败的当前节点而非只重看 task 级目标')
+  assert.match(prompt, /Target node input \(first 1500 chars\): "节点自己的输入"/)
+  assert.match(prompt, /reached its output token limit/)
+  assert.match(prompt, /2-6 concrete subtasks/, 'max-tokens 拆解要求至少 2 个子任务')
+  assert.match(prompt, /Target node input refs: \["docs\/spec.md"\]/)
+  assert.match(prompt, /Target node execution mode: agent/)
+  assert.equal(plan.created.length, 2)
+  assert.deepEqual(plan.created[0].input_refs, ['docs/spec.md'], '拆出的子节点继承 input_refs，文件型 agent 节点不丢输入')
+  assert.equal(plan.created[0].execution_mode, 'agent', '拆出的子节点继承 execution_mode')
+  assert.equal(plan.created[0].input, '节点自己的输入', '拆出的子节点继承父节点 input')
+})
+
+test('CLI routing apply <mode> 用同一 mode 算建议并落盘；非法模式拒绝', async () => {
+  const svc = makeService()
+  svc.config.routingMode = 'balanced'
+  svc.suggestRoutingWeights = (mode) => ({
+    ok: true,
+    weights: mode === 'qualityFirst'
+      ? { q: 0.9, s: 0.55, r: 0.35, c: 0.15, l: 0.2, f: 0.1 }
+      : { q: 0.55, s: 0.4, r: 0.15, c: 0.35, l: 0.3, f: 0.1 }
+  })
+  const { createCommandHandlers } = await import('../lib/cli.js')
+  const h = createCommandHandlers(svc, {})
+  const res = h.routing('apply qualityFirst')
+  assert.equal(res.kind, 'success')
+  const app = svc.loadRoutingWeights()
+  assert.equal(app.mode, 'qualityFirst', '建议所用 mode 与落盘 mode 必须一致')
+  assert.equal(app.weights.q, 0.9, 'qualityFirst 建议不应污染 balanced 的权重')
+  assert.equal(svc._routingWeightsFor('qualityFirst')?.q, 0.9)
+  const bad = h.routing('apply nope')
+  assert.equal(bad.kind, 'error')
+  assert.match(bad.text, /非法路由模式/)
+})
+
+test('service: 普通 planner 拆解也继承 input_refs/execution_mode/input', async () => {
+  const svc = makeService()
+  const llm = fakeLlm([JSON.stringify({ children: [
+    { goal: 'a', task_type: 'general', capability: ['general'] },
+    { goal: 'b', task_type: 'general', capability: ['general'] }
+  ] })])
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const tid = started.taskId
+  const root = svc.store.getNode(tid, 'T0')
+  svc.store.update('nodes', { ...root, input_refs: ['README.md'], execution_mode: 'agent', input: 'raw' })
+  const plan = await svc.planAutomatically(tid, 'T0', svc.store.get('tasks', tid), svc.store.getNode(tid, 'T0'), null, null)
+  assert.equal(plan.created[0].execution_mode, 'agent', '非 overflow 自动拆解也保留 agent 模式')
+  assert.deepEqual(plan.created[0].input_refs, ['README.md'])
+  assert.equal(plan.created[0].input, 'raw')
+})
+
+test('service: decompose replace 校验失败不改旧子树/replanCount（原子替换）', async () => {
+  const svc = makeService()
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: '原有效子', task_type: 'general', capability: ['general'] }] })
+  const before = JSON.stringify(svc.store.getNode(tid, 'T0.1'))
+  const countBefore = Number(svc.store.get('tasks', tid).replanCount ?? 0)
+  assert.throws(() => svc.decompose({ task_id: tid, parent_id: 'T0', replace: true, children: Array.from({ length: 11 }, (_, i) => ({ goal: 'c' + i, task_type: 'general', capability: ['general'] })) }), /maxChildrenPerNode/)
+  assert.equal(svc.store.getNode(tid, 'T0.1').status, JSON.parse(before).status, '校验失败不得把旧子节点标 replaced')
+  assert.equal(JSON.stringify(svc.store.getNode(tid, 'T0.1')), before)
+  assert.equal(Number(svc.store.get('tasks', tid).replanCount ?? 0), countBefore, '失败重规划不计 replanCount')
+})
+
+test('service: 子节点恢复成功后旧聚合失效并重新聚合最新结果', async () => {
+  const svc = makeService()
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [
+    { goal: 'a', task_type: 'general', capability: ['general'] },
+    { goal: 'b', task_type: 'general', capability: ['general'] }
+  ] })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'complete', resultValue: { part: 1 } })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.2'), status: 'failed', failureType: 'TRANSIENT' })
+  svc.store.append('attempts', { id: 'att-b-transient', taskId: tid, nodeId: 'T0.2', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'error', reason: 'timeout', failureType: 'TRANSIENT', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  await svc.executeTree(tid, null, {})
+  let root = svc.store.getNode(tid, 'T0')
+  assert.equal(root.status, 'complete')
+  assert.ok(!JSON.stringify(root.resultValue).includes('T0.2'), '初始聚合只有成功子节点 A')
+  svc.executeOneNode = async (task, node) => {
+    svc.store.update('nodes', { ...svc.store.getNode(task.id, node.id), status: 'complete', resultValue: { part: 2 } })
+    return { nodeId: node.id, status: 'complete', cost: 0, usage: { input: 0, output: 0, cached: 0 }, latencyMs: 1 }
+  }
+  const r = await svc.recover({ task_id: tid, node_id: 'T0.2' }, null)
+  assert.equal(r.succeeded, true)
+  root = svc.store.getNode(tid, 'T0')
+  assert.equal(root.status, 'decomposed', '子节点恢复成功使旧聚合失效')
+  assert.equal(root.resultValue, null)
+  await svc.executeTree(tid, null, {})
+  root = svc.store.getNode(tid, 'T0')
+  assert.equal(root.status, 'complete')
+  assert.ok(JSON.stringify(root.resultValue).includes('T0.2'), '重新聚合应包含恢复后的 T0.2 产出')
+})
+
+test('service: settlePolicy 仅 succeeded；重复不重复采样；reset 清除路由权重', async () => {
+  const svc = makeService()
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: 'a', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'complete', quality: { overall: 0.9 }, finalModel: 'deepseek-v4-flash' })
+  svc.store.append('attempts', { id: 'att-policy', taskId: tid, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'complete', fromCache: false, precheck: false, cost: 0.001, latencyMs: 5 })
+  svc.store.update('tasks', { ...svc.store.get('tasks', tid), status: 'failed' })
+  const failed = svc.settlePolicy({ task_id: tid })
+  assert.equal(failed.skipped, true)
+  assert.equal(failed.policyId, null)
+  assert.equal(svc.store.query('policies', () => true).length, 0, '失败任务不得生成 active 策略')
+  svc.store.update('tasks', { ...svc.store.get('tasks', tid), status: 'succeeded' })
+  const a = svc.settlePolicy({ task_id: tid })
+  assert.ok(a.policyId)
+  const samplesBefore = svc.store.load('routing_samples').length
+  const b = svc.settlePolicy({ task_id: tid })
+  assert.equal(b.skipped, true)
+  assert.equal(svc.store.load('routing_samples').length, samplesBefore, '重复 settle 不重复采样')
+  svc.setRoutingWeights('balanced', { q: 0.6, s: 0.4, r: 0.1, c: 0.3, l: 0.2, f: 0.05 }, 'test')
+  assert.ok(fs.existsSync(svc.routingWeightsFile()))
+  await svc.resetState()
+  assert.equal(svc._routingWeightsFor('balanced'), null)
+  assert.equal(fs.existsSync(svc.routingWeightsFile()), false)
+})
+
+test('service: max-tokens 拆解被 maxTotalNodes 预检拦下 → ESCALATE 交互（不再 decompose 静默）', async () => {
+  const svc = new CortexService(makeContext(), { stateDir: mkTmpDir('cortex-split-cap-'), modelsFile: null, maxTotalNodes: 3 })
+  let llmCalls = 0
+  const llm = { stream: () => { llmCalls += 1; return (async function* () { yield { type: 'text-delta', text: '{}' }; yield { type: 'finish', reason: 'completed' } })() } }
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const started = await svc.startTask({ goal: 'capped', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.1, capability: ['general'] } }, null)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: 'a', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'failed', failureType: 'CONTEXT_FAILURE', failureReason: 'finish: max-tokens' })
+  svc.store.append('attempts', { id: 'att-cap', taskId: tid, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'max-tokens', failureType: 'CONTEXT_FAILURE', reason: 'finish: max-tokens', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  const r = await svc.recover({ task_id: tid, node_id: 'T0.1' }, null)
+  assert.equal(r.action, 'escalate')
+  assert.notEqual(r.succeeded, true)
+  assert.equal(llmCalls, 0, '预检拦下时不应发 planner 调用')
+  assert.ok(svc.store.query('interactions', (i) => i.taskId === tid).length >= 1, '应建 ESCALATION 交互')
+  assert.match(String(svc.store.getNode(tid, 'T0.1').failureReason), /maxTotalNodes|max-tokens|node T0\.1/)
+})
+
+test('service: approveCritical 内层操作失败不消耗请求、不记 approval PASS', async () => {
+  const svc = makeService()
+  svc.store.append('intents', { id: 'int-bad-approve', kind: 'intent', status: 'open', eventKind: 'approval.requested', action: 'approve:lift', facts: { pendingOp: { op: 'lift', args: { task_id: 'missing-task', node_id: 'x', reason: 'test' } } }, createdAt: new Date().toISOString() })
+  const r = await svc.approveCritical('int-bad-approve', { by: 'test' }, null)
+  assert.equal(r.ok, false)
+  assert.equal(r.approved, false)
+  const req = svc.store.query('intents', (i) => i.id === 'int-bad-approve')[0]
+  assert.equal(req.status, 'open', '失败不得消耗请求')
+  assert.ok(!svc.ledgerRows().some((g) => g.kind === 'approval' && String(g.detail).includes('int-bad-approve')), '失败不记 approval PASS')
+  const ui = fs.readFileSync(new URL('../lib/ui-server.js', import.meta.url), 'utf8')
+  assert.ok(ui.includes("apiStrict('/api/organization'"), '组织待办/批准 UI 应使用 apiStrict，不能把 400 当成功')
+  for (const marker of ["apiStrict('/api/tune'", "apiStrict('/api/executor-fallback'", "apiStrict('/api/models/refresh'", "apiStrict('/api/models/"]) assert.ok(ui.includes(marker), '模型/自优化写请求应使用 apiStrict: ' + marker)
+})
+
+test('service: l0Api run 未传 input 回退 sampleInput；CLI l0 run 支持样例与显式 JSON', async () => {
+  const svc = makeService()
+  const added = await svc.l0Api('add', { name: '样例数组计数', code: 'function run(input){ if(!Array.isArray(input)) throw new Error("needs-array"); return { n: input.length } }', sampleInput: ['a'], sampleOutput: { n: 1 } })
+  const id = added.capability.id
+  const r = await svc.l0Api('run', { id })
+  assert.deepEqual(r.output, { n: 1 }, '未传 input 时使用入库 sampleInput')
+  const { createCommandHandlers } = await import('../lib/cli.js')
+  const h = createCommandHandlers(svc, {})
+  const sample = await h.l0('run ' + id)
+  assert.equal(sample.kind, 'success')
+  assert.match(sample.text, /"n":1/)
+  const explicit = await h.l0('run ' + id + ' ["a","b"]')
+  assert.equal(explicit.kind, 'success')
+  assert.match(explicit.text, /"n":2/)
+  const bad = await h.l0('run ' + id + ' {bad')
+  assert.equal(bad.kind, 'error')
+})
+
+test('service/ui: 评测质量按能力写 eval_quality，矩阵不把静态 profiles 当实测；measured 重启后保留', async () => {
+  const svc = makeService()
+  svc.evalCaseSubtask = async (model, c, cap, subId) => ({
+    caseId: subId, status: 'complete', cost: 0.001, latencyMs: 1, usage: { input: 1, output: 1, cached: 0 },
+    quality: cap === 'classification' ? { overall: 0.575, hardFails: [] } : null,
+    dims: null, capability: cap, selfConfidence: 0.9, missing: []
+  })
+  const out = await svc.evaluate({ cases: [
+    { id: 'c1', input: 'x', capability: ['classification'], task_type: 'classification' },
+    { id: 'c2', input: 'y', capability: ['document_analysis'], task_type: 'document_analysis' }
+  ], models: ['deepseek-v4-flash'], task_type: 'classification' }, null)
+  const m = svc.model('deepseek-v4-flash')
+  assert.equal(m.eval_quality.classification, 0.575, '按 capability 写真实评测质量，而非只写 task_type')
+  assert.equal(m.eval_quality.document_analysis, null, '无成功质量能力记 null，覆盖静态基准')
+  assert.ok(m.measured.includes('classification'))
+  const port = 18993
+  const ui = createUiServer(svc, { port })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  try {
+    const payload = await (await fetch(`http://127.0.0.1:${port}/api/matrix`)).json()
+    const row = payload.models.find((x) => x.id === 'deepseek-v4-flash')
+    assert.equal(row.qualityByCap.classification, 0.575, '矩阵能力质量应显示本轮真实评测值，不是静态 0.92')
+    assert.equal(row.qualityByCap.document_analysis, null, '成功率/分维登记 measured 不足以把静态 profiles 当质量实测')
+  } finally { ui.stop() }
+  const svc2 = new CortexService(makeContext(), { stateDir: svc.stateDir, modelsFile: null })
+  const m2 = svc2.model('deepseek-v4-flash')
+  assert.equal(m2.eval_quality.classification, 0.575, 'eval_quality 跨重启恢复')
+  assert.ok(m2.measured.includes('classification'), 'measured 能力集合跨重启恢复')
+})
+
+test('service: DECOMPOSE 恢复规划失败不预写 replaced；孤立 replaced 叶子 finalize 不假成功', async () => {
+  const svc = makeService()
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: 'g', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1, capability: ['general'] } }, parent)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: '子', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'failed', failureType: 'UNKNOWN_FAILURE' })
+  svc.store.append('attempts', { id: 'att-dec-fail', taskId: tid, nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'error', failureType: 'UNKNOWN_FAILURE', reason: 'boom', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  // 无 llm → planAgent 抛错；旧实现已先把节点写 replaced → finalize 当通过
+  await svc.finishPipeline(tid, null)
+  const node = svc.store.getNode(tid, 'T0.1')
+  assert.equal(node.status, 'failed', '规划失败保持 failed，不能写 replaced')
+  assert.equal(svc.store.children(tid, 'T0.1').length, 0)
+  assert.notEqual(svc.store.get('tasks', tid).status, 'succeeded', 'DECOMPOSE 失败不得被 finalize 当通过')
+  // 防御性：遗留的孤立 replaced 叶子（0 子节点）不得算通过
+  const s2 = await svc.startTask({ goal: 'g2', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1, capability: ['general'] } }, parent)
+  svc.decompose({ task_id: s2.taskId, parent_id: 'T0', children: [{ goal: '子2', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(s2.taskId, 'T0.1'), status: 'replaced' })
+  await svc.review({ task_id: s2.taskId, decisions: [{ node_id: 'T0', status: 'complete', next_action: 'accept', reason_code: 'root', confidence: 0.9 }] }, null)
+  assert.notEqual(svc.store.get('tasks', s2.taskId).status, 'succeeded', 'review 同样不能把孤立 replaced 叶子算通过')
+  svc.finalizeForcedTask(s2.taskId)
+  assert.equal(svc.store.get('tasks', s2.taskId).status, 'failed', '孤立 replaced 叶子不能冒充成功')
+})
+
+test('service: finishPipeline 在 autoSplit 部分失败后继续下一轮恢复新子节点', async () => {
+  const svc = makeService()
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const started = await svc.startTask({ goal: '部分失败', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1, capability: ['general'] } }, parent)
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: '子', task_type: 'general', capability: ['general'] }] })
+  svc.store.update('nodes', { ...svc.store.getNode(tid, 'T0.1'), status: 'failed', failureType: 'CONTEXT_FAILURE' })
+  const calls = []
+  svc.recover = async (args) => {
+    calls.push(args.node_id)
+    if (args.node_id === 'T0.1') {
+      svc.store.append('nodes', { id: 'T0.1.1', taskId: tid, parentId: 'T0.1', path: 'T0.1.1', depth: 2, type: 'executor', status: 'failed', goal: '小', taskType: 'general', quality_requirement: 0.85, risk: 0.2 })
+      const p = svc.store.getNode(tid, 'T0.1')
+      svc.store.update('nodes', { ...p, status: 'decomposed', type: 'planning' })
+      return { taskId: tid, nodeId: 'T0.1', action: 'decompose', succeeded: false, autoSplit: { executed: true } }
+    }
+    return { taskId: tid, nodeId: args.node_id, action: 'retry', succeeded: true }
+  }
+  let executed = 0
+  svc.executeTree = async () => { executed += 1 }
+  svc.review = async () => ({ decisions: [{ node_id: 'T0.1.1', status: 'complete' }] })
+  const out = await svc.finishPipeline(tid, null)
+  assert.ok(out.rounds >= 2, 'autoSplit 已实际执行后应进入下一轮，而不是立即 break')
+  assert.ok(calls.includes('T0.1.1'), '新失败子节点应被恢复环 recover')
+  assert.ok(executed >= 1)
+})
+
+test('service: repeat_vote 全部 max-tokens → 节点 failureType=CONTEXT_FAILURE（不是 QUALITY_FAILURE）', async () => {
+  const svc = new CortexService(makeContext(), { stateDir: mkTmpDir('cortex-multivote-max-'), modelsFile: null })
+  const llm = { stream: () => (async function* () { yield { type: 'text-delta', text: '{"result":"cut' }; yield { type: 'finish', reason: 'max-tokens' } })() }
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const started = await svc.startTask({ goal: '多投票上限', profile: { task_type: 'evaluation', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.8, budget_limit: 0.2, capability: ['general'] } })
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: '评测子任务', task_type: 'evaluation', capability: ['general'] }] })
+  // 直接验证本轮多投票写回的分类；避免额外 planner 调用干扰（无可用规划输出）
+  svc.splitOverflowIntoSubtasks = async () => ({ ok: false, skipped: 'test' })
+  await svc.executeTree(tid, null, {})
+  const n = svc.store.getNode(tid, 'T0.1')
+  assert.equal(n.status, 'failed')
+  assert.equal(n.failureType, 'CONTEXT_FAILURE', '多投票失败必须保留 CONTEXT_FAILURE，才能走 max-tokens 自动拆解')
+  assert.equal(svc.store.children(tid, 'T0.1').length, 0, '测试桩未拆解，节点保持可见失败')
+})
+
+test('service: 运行时 maxDepth 生效——深度上限的 CONTEXT_FAILURE 不再发 planner 调用，转 ESCALATE 交互', async () => {
+  const svc = new CortexService(makeContext(), { stateDir: mkTmpDir('cortex-depth-limit-'), modelsFile: null, maxDepth: 2 })
+  let llmCalls = 0
+  const llm = { stream: () => { llmCalls += 1; return (async function* () { yield { type: 'text-delta', text: '{}' }; yield { type: 'finish', reason: 'completed' } })() } }
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const started = await svc.startTask({ goal: '深度边界', profile: { task_type: 'general', domain: 'general', complexity: 0.3, risk: 0.2, quality_requirement: 0.85, budget_limit: 0.1, capability: ['general'] } })
+  const tid = started.taskId
+  svc.decompose({ task_id: tid, parent_id: 'T0', children: [{ goal: '中层', task_type: 'general', capability: ['general'] }] })
+  svc.decompose({ task_id: tid, parent_id: 'T0.1', children: [{ goal: '深度叶子', task_type: 'general', capability: ['general'] }] })
+  const leaf = svc.store.getNode(tid, 'T0.1.1')
+  svc.store.update('nodes', { ...leaf, status: 'failed', failureType: 'CONTEXT_FAILURE', failureReason: 'finish: max-tokens' })
+  svc.store.append('attempts', { id: 'att-depth-max', taskId: tid, nodeId: 'T0.1.1', model: 'deepseek-v4-flash', tier: 'L1', status: 'failed', stopReason: 'max-tokens', failureType: 'CONTEXT_FAILURE', reason: 'finish: max-tokens', cost: 0.001, multi: false, repeat: false, voteIndex: 0 })
+  const r = await svc.recover({ task_id: tid, node_id: 'T0.1.1' }, null)
+  assert.equal(r.action, 'escalate')
+  assert.notEqual(r.succeeded, true)
+  assert.equal(llmCalls, 0, '深度已满不应先发 planner 调用再失败')
+  assert.ok(svc.store.query('interactions', (i) => i.taskId === tid).length >= 1, '应生成人工升级交互')
+})
+
+test('service: 评测用例能力自动判断——省略 capability 时调用 infer 并回写 capabilityInferred', async () => {
+  const svc = makeService()
+  const llm = fakeLlm([JSON.stringify({ capabilities: ['summarization'] })])
+  svc.ctx = makeContext({ get: (n) => (n === 'llm' ? llm : undefined) })
+  const r = await svc.evalCasesApi('add', { input: '总结一段文章', goal: '输出摘要' })
+  assert.deepEqual(r.case.capability, ['summarization'])
+  assert.equal(r.case.capabilityInferred, true)
+  assert.equal(r.case.task_type, 'summarization')
+  const ui = fs.readFileSync(new URL('../lib/ui-server.js', import.meta.url), 'utf8')
+  assert.ok(ui.includes('...(cap?{capability:[cap],task_type:caplessType(cap)}:{})'), '页面自动能力选项不得再固定发送 general')
 })

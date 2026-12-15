@@ -317,10 +317,10 @@ test('端到端流程冒烟：start → decompose → execute → review → rec
   assert.ok(recovered.action, `缺少恢复动作: ${JSON.stringify(recovered)}`)
   assert.ok(['retry', 'switch', 'attempt_upgrade', 'decompose', 'escalate', 'human'].includes(recovered.action))
 
-  // 6. policy 沉淀
+  // 6. policy 沉淀——流程中仍有失败节点（任务未 succeeded），按新契约不得沉淀 active 策略
   const policy = await tool('cortex_policy').execute({ task_id: started.taskId }, { agent: parent, signal: new AbortController().signal })
-  assert.ok(policy.policyId)
-  assert.ok(policy.sampleSize >= 1)
+  assert.equal(policy.skipped, true, '含失败节点的任务不沉淀 active 策略')
+  assert.equal(policy.policyId, null)
 
   // 7. report（KPI）
   const report = await tool('cortex_report').execute({ task_id: started.taskId }, { agent: parent, signal: new AbortController().signal })
@@ -657,7 +657,12 @@ test('cortex_probe approve 工具层：等待批准链真正执行（防"未决 
   const parent = { session: { id: 'session-approve', header: {} }, options: {} }
   // 切到部门模式（治理面生效）：CLI 通路（工具面不含模式切换——组织模式是运维开关）
   const cmd = ctx._commands[0].handler
-  assert.equal((await cmd({ rawInput: 'org mode department' })).kind, 'success')
+  const modePending = await cmd({ rawInput: 'org mode department' })
+  assert.equal(modePending.kind, 'success')
+  const modeReq = /request ([^\s）]+)/.exec(modePending.text)?.[1]
+  assert.ok(modeReq, 'department 切换应返回待批 request id')
+  const modeApproved = await tool('cortex_probe').execute({ action: 'approve', request_id: modeReq, note: '回归启用部门' }, { agent: parent, signal: new AbortController().signal })
+  assert.equal(modeApproved.ok, true, '批准后 department 模式才生效')
   // 高风险任务 + 一个节点 → 否决 → 解除否决须人工审批
   const started = await tool('cortex_start').execute({
     goal: '高风险安全评审',

@@ -345,9 +345,17 @@ test('api: /api/organization GET/POST（任务级模式/全局默认/白名单/4
     assert.equal(tasksStd.body.tasks[0].organization, null)
     assert.equal(tasksStd.body.tasks[0].organizationMode, 'standard', '任务级模式随任务下发')
     assert.equal(tasksStd.body.pending, null, '纯 standard 会话不下发待办')
-    // 任务级模式改判（带 task_id）：只改该任务，全局默认不变；未归属节点补齐归属
-    const onTask = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department', task_id: 't-org' })
-    assert.equal(onTask.status, 200)
+    // 任务级模式改判（带 task_id）：department 受 criticalApproval 门控——先挂起，HTTP 400 + needsApproval；
+    // 批准后只改该任务，全局默认不变；未归属节点补齐归属。
+    const pendingTaskMode = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department', task_id: 't-org', reason: '测试任务治理' })
+    assert.equal(pendingTaskMode.status, 400)
+    assert.equal(pendingTaskMode.body.needsApproval, true)
+    assert.ok(pendingTaskMode.body.requestId, '应生成待批 request')
+    assert.equal(svc.organizationModeOf('t-org'), 'standard', '批准前不得生效')
+    const approvedTaskMode = await httpPostJson(8803, '/api/organization', { action: 'approve', id: pendingTaskMode.body.requestId, note: '测试批准' })
+    assert.equal(approvedTaskMode.status, 200)
+    assert.equal(approvedTaskMode.body.result?.ok, true)
+    const onTask = { status: approvedTaskMode.status, body: approvedTaskMode.body.result }
     assert.equal(onTask.body.mode, 'department')
     assert.equal(onTask.body.taskId, 't-org', '任务级改判回执带任务 id')
     assert.equal(svc.organizationMode(), 'standard', '全局默认不受影响（任务属性语义）')
@@ -387,8 +395,13 @@ test('api: /api/organization GET/POST（任务级模式/全局默认/白名单/4
     const off = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'standard', task_id: 't-org' })
     assert.equal(off.body.mode, 'standard')
     assert.equal(svc.organizationModeOf('t-org'), 'standard')
-    // 不带 task_id = 改全局默认（供运维/脚本；控制台已无按钮）
-    const global = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department' })
+    // 不带 task_id = 改全局默认（供运维/脚本；控制台已无按钮）——同样须 reason + 人工审批
+    const pendingGlobalMode = await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'department', reason: '测试全局治理' })
+    assert.equal(pendingGlobalMode.status, 400)
+    assert.equal(pendingGlobalMode.body.needsApproval, true)
+    const approvedGlobalMode = await httpPostJson(8803, '/api/organization', { action: 'approve', id: pendingGlobalMode.body.requestId })
+    assert.equal(approvedGlobalMode.status, 200)
+    const global = { status: approvedGlobalMode.status, body: approvedGlobalMode.body.result }
     assert.equal(global.body.scope, 'default')
     assert.equal(svc.organizationMode(), 'department')
     await httpPostJson(8803, '/api/organization', { action: 'mode', mode: 'standard' })
@@ -469,3 +482,46 @@ test('task-view: 评分标量化（7 维对象→标量、空对象→null、非
   assert.equal(resultViewOf(null), null)
   assert.ok(v.resultView, '节点视图带可读产出（服务端生成）')
 })
+
+test('api: /api/l0 与 /api/capabilities 的校验失败在超时内返回 4xx，不产生 unhandledRejection', async () => {
+  const dir = mkTmpDir('cortex-api-reject-')
+  const svc = new CortexService({ logger: { info() {}, warn() {}, error() {}, debug() {} }, get: () => undefined }, { stateDir: dir, modelsFile: null })
+  const ui = createUiServer(svc, { port: 8804 })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  const unhandled = []
+  const onUnhandled = (reason) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const badAdd = await httpPostJson(8804, '/api/l0', { action: 'add', name: '' })
+    assert.equal(badAdd.status, 400, '缺 name 的 L0 add 应返回 400（旧实现 Promise reject 无响应）')
+    assert.equal(badAdd.body.ok, false)
+    assert.match(badAdd.body.error, /name 必填/)
+    const missingL0 = await httpPostJson(8804, '/api/l0', { action: 'remove', id: 'nope' })
+    assert.equal(missingL0.status, 404, '不存在的 L0 删除应返回 404 JSON')
+    const missingDel = await httpDeleteJson(8804, '/api/l0', { id: 'nope' })
+    assert.equal(missingDel.status, 404)
+    const badCap = await httpPostJson(8804, '/api/capabilities', { name: '' })
+    assert.equal(badCap.status, 400, '同步 capabilityApi 抛错不能变 unhandledRejection')
+    assert.match(badCap.body.error, /name required|能力名必填/)
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(unhandled.length, 0, '所有请求失败都应被路由处理，不得有 unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    ui.stop()
+  }
+})
+
+function httpDeleteJson(port, p, payload) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload)
+    const req = http.request({ host: '127.0.0.1', port, path: p, method: 'DELETE', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, (res) => {
+      let b = ''
+      res.setEncoding('utf8')
+      res.on('data', (c) => { b += c })
+      res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(b) }) } catch { resolve({ status: res.statusCode, body: null }) } })
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}

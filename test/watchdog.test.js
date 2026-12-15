@@ -1170,3 +1170,67 @@ test('watchdog: _updateRule 用 updatedAt 乐观并发——暂停/删除后的�
   assert.equal(cur.deleted, true)
   assert.notEqual(cur.state, 'done')
 })
+
+test('watchdog: 评估 LLM await 期间 pause → 不记评估完成/不回注/不写 GoalBar', async () => {
+  const events = [{ type: 'user/message', data: {} }]
+  const agent = agentStub('s-1', events)
+  let release
+  let startedResolve
+  const gate = new Promise((r) => { release = r })
+  const started = new Promise((r) => { startedResolve = r })
+  const { watchdog, ctx } = makeWatchdog({ llm: { stream: async function* () {
+    startedResolve()
+    await gate
+    yield { type: 'text-delta', text: JSON.stringify({ met: true, score: 0.95, summary: 'ok', issues: [], remediation: '' }) }
+    yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }
+    yield { type: 'finish', reason: 'completed' }
+  } } })
+  ctx._set('agents', { get: () => agent })
+  const rule = watchdog.addGoal({ target: { workspaceId: 'ws-1' }, goal: { objectives: ['x'], maxRounds: 3 } })
+  await watchdog.tickOnce(Date.now() + 1)
+  events.push({ type: 'assistant/message', data: {} })
+  const p = watchdog.tickOnce(Date.now() + 2)
+  await started
+  watchdog.pause(rule.id)
+  release()
+  await p
+  assert.equal(agent.followups.length, 1, 'pause 后不注入达成摘要')
+  assert.equal(watchdog.getRule(rule.id).state, 'paused', 'pause 状态不被旧快照覆盖')
+  assert.equal(watchdog.listRuns(100).filter((r) => ['eval', 'complete', 'remedy'].includes(r.type)).length, 0, '评估/完成/回注流水不应产生')
+})
+
+test('watchdog: task-list 注入 await 期间 pause → resume 后不重复注入同一条', async () => {
+  const events = [{ type: 'user/message', data: {} }]
+  const agent = agentStub('s-1', events)
+  const { watchdog, ctx } = makeWatchdog()
+  ctx._set('agents', { get: () => agent })
+  const rule = watchdog.addTaskList({ target: { workspaceId: 'ws-1' }, name: '序列', tasks: ['任务一', '任务二', '任务三'] })
+  await watchdog.tickOnce(Date.now())
+  assert.equal(agent.followups.length, 1)
+  events.push({ type: 'assistant/message', data: {} })
+  let release
+  let enteredResolve
+  const gate = new Promise((r) => { release = r })
+  const entered = new Promise((r) => { enteredResolve = r })
+  const original = watchdog._inject.bind(watchdog)
+  let calls = 0
+  watchdog._inject = async (sessionId, text, opts) => {
+    const res = await original(sessionId, text, opts)
+    calls += 1
+    if (calls === 1) { enteredResolve(); await gate }
+    return res
+  }
+  const p = watchdog.tickOnce(Date.now() + 1000)
+  await entered
+  watchdog.pause(rule.id)
+  release()
+  await p
+  assert.equal(agent.followups.length, 2, '任务二已注入一次')
+  assert.equal(watchdog.getRule(rule.id).state, 'paused')
+  watchdog.resume(rule.id)
+  await watchdog.tickOnce(Date.now() + 2000)
+  assert.equal(agent.followups.length, 2, 'resume 后不得重复注入 task2（进度已合并保存）')
+  const afterResume = watchdog.getRule(rule.id)
+  assert.equal(afterResume.progress.currentIndex, 1)
+  assert.ok(afterResume.progress.lastInjectedAt, '注入水位仍保留')
+})

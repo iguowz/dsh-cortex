@@ -1495,6 +1495,16 @@ test('compute: 多数决合并与早停判定——提取轮 vote 确定性一�
   assert.equal(c.recordsAgree(null, [{ t: 'a' }]), false, '空轮参与比较安全')
 })
 
+test('compute: mergeRecords 同轮重复只计一票（不能伪造多数决）', () => {
+  const c = computeModule
+  const dup = c.mergeRecords([[{ t: 'a' }, { t: 'a' }], [{ t: 'b' }]])
+  assert.equal(dup.records.length, 0, '仅一轮出现的重复记录不得跨过 ceil(2/2)=1 门槛')
+  assert.equal(dup.support[c.canonicalRecord({ t: 'a' })], undefined)
+  const agreed = c.mergeRecords([[{ t: 'a' }, { t: 'a' }], [{ t: 'a' }]])
+  assert.equal(agreed.records.length, 1, '两轮支持仍可纳入')
+  assert.equal(agreed.support[c.canonicalRecord({ t: 'a' })], 2, 'support 是支持轮数，不是出现次数')
+})
+
 const computeModule = {
   computeStats, canonicalRecord, mergeRecords, recordsAgree, inferComputeSpec, schemaKeyToOp, statisticsNode, wordsFromRecords
 }
@@ -2126,4 +2136,79 @@ test('recovery: confidence=null 的模式条目按计数比回退，不被误过
   const patterns = [{ id: 'fp-nullconf', node_type: 'x', failure_type: FAILURE_TYPES.TRANSIENT, failure_count: 10, recovery_success_count: 9, best_recovery_action: RECOVERY_ACTIONS.RETRY, confidence: null }]
   const d = decideRecovery({ node: { taskType: 'x', attemptCount: 0, depth: 1 }, attempt: { stopReason: 'error', reason: 'boom', error: 'timeout', modelTier: 'L1', model: 'm' }, patterns, models: [], risk: 0.2 })
   assert.equal(d.patternUsed, 'fp-nullconf', '缺 confidence 应回退 9/10，而不是 Number(null)=0 被过滤')
+})
+
+test('recovery: 输出 token 上限是硬事实 → 可拆则 DECOMPOSE（autoExecute），深度上限升级，旧 pattern 不覆盖', () => {
+  const attempt = { stopReason: 'max-tokens', modelTier: 'L1', gate: null }
+  const patterns = [{ id: 'fp-old', node_type: 'x', failure_type: FAILURE_TYPES.CONTEXT_FAILURE, failure_count: 10, recovery_success_count: 9, best_recovery_action: RECOVERY_ACTIONS.RETRY_PROMPT, confidence: 0.9 }]
+  const d = decideRecovery({ node: { taskType: 'x', attemptCount: 1, depth: 1 }, attempt, patterns, models: [], snapshot: {} })
+  assert.equal(d.action, RECOVERY_ACTIONS.DECOMPOSE)
+  assert.equal(d.autoExecute, true)
+  assert.equal(d.splitCause, 'max-tokens')
+  assert.equal(d.patternUsed, undefined, 'max-tokens 不能被旧 retry_prompt 学习模式覆盖')
+  const deep = decideRecovery({ node: { taskType: 'x', attemptCount: 1, depth: 6 }, attempt, patterns: [], models: [], snapshot: {} })
+  assert.equal(deep.action, RECOVERY_ACTIONS.ESCALATE, '达到 maxDepth 不再拆，也不缩短提示词重试')
+  const risky = decideRecovery({ node: { taskType: 'x', attemptCount: 2, depth: 1 }, attempt, patterns: [], models: [], snapshot: {}, risk: 0.9 })
+  assert.equal(risky.action, RECOVERY_ACTIONS.HUMAN, '高风险连续失败的人工门优先于自动拆解')
+})
+
+test('executor: runChatCompletion 非 raw 失败保留 max-tokens stopReason', async () => {
+  const ctx = makeLlmCtx(async function* () {
+    yield { type: 'text-delta', text: '{"result":"partial"' }
+    yield { type: 'finish', reason: 'max-tokens' }
+  })
+  const out = await runChatCompletion(ctx, { provider: 'p', model: 'm', maxOutputTokens: 16 }, 'prompt', null)
+  assert.equal(out.ok, false)
+  assert.equal(out.stopReason, 'max-tokens', '失败结果必须带出 max-tokens（不再只剩 error）')
+  assert.match(out.error, /max-tokens/)
+})
+
+test('executor: chat 非 JSON 且 finish=max-tokens → out.stopReason=max-tokens（供 CONTEXT_FAILURE 分类）', async () => {
+  const store = new JsonlStore(mkTmpDir('cx-chat-max-'))
+  const ctx = makeLlmCtx(async function* () {
+    yield { type: 'text-delta', text: '{"result":"cut' }
+    yield { type: 'finish', reason: 'max-tokens' }
+  })
+  const out = await executeNode({
+    store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: { type: 'object', properties: { result: { type: 'string' } } }, execution_mode: 'chat' },
+    model: { id: 'm1', provider: 'p', tier: 'L1', maxOutputTokens: 16 }, parent: null, ctx, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1'
+  })
+  assert.equal(out.status, 'failed')
+  assert.equal(out.stopReason, 'max-tokens')
+})
+
+test('executor: agent 回退 chat 也 max-tokens 时保留失败 stopReason', async () => {
+  const store = new JsonlStore(mkTmpDir('cx-agent-max-'))
+  const subagents = { startActivation: async () => ({ childId: 'c-max', result: Promise.resolve({ stopReason: 'max-tokens', output: [] }), dispose: async () => {} }) }
+  const llm = { stream: () => (async function* () {
+    yield { type: 'text-delta', text: '{"result"' }
+    yield { type: 'finish', reason: 'max-tokens' }
+  })() }
+  const ctx = { get: (n) => (n === 'subagents' ? subagents : n === 'llm' ? llm : undefined) }
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const out = await executeNode({
+    store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: { type: 'object' }, execution_mode: 'agent' },
+    model: { id: 'm1', provider: 'p1', tier: 'L1' }, parent, ctx, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1'
+  })
+  assert.equal(out.status, 'failed')
+  assert.equal(out.stopReason, 'max-tokens', '回退 chat 也触顶时不得退回 completed/error')
+})
+
+test('executor: continuable turn/end.reason.kind=max-tokens 不再被硬编码 completed 掩盖', async () => {
+  const store = new JsonlStore(mkTmpDir('cx-cc-max-'))
+  const subagents = { startActivation: async () => ({ childId: 'cc-max-2', result: Promise.resolve({ stopReason: 'completed', output: [] }), dispose: async () => {} }), sendMessage: async () => 'mid', drainChildren: async () => {} }
+  const sessions = { get: () => ({ events: [
+    { type: 'assistant/message', data: { content: [{ type: 'text', text: '{"result":"partial"}' }] } },
+    { type: 'turn/end', data: { reason: { kind: 'max-tokens' } } }
+  ] }) }
+  const agents = { get: () => ({ status: 'idle' }) }
+  const ctx = { get: (n) => (n === 'subagents' ? subagents : n === 'sessions' ? sessions : n === 'agents' ? agents : undefined) }
+  const parent = { session: { id: 's1', header: {} }, options: {} }
+  const out = await executeNode({
+    store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: { type: 'object' }, execution_mode: 'agent' },
+    model: { id: 'm1', provider: 'p1', tier: 'L1' }, parent, ctx, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1',
+    continuableCorrection: true, continuableTimeoutMs: 1000
+  })
+  assert.equal(out.status, 'failed')
+  assert.equal(out.stopReason, 'max-tokens', 'continuable 的 turn/end 输出上限必须传播')
 })

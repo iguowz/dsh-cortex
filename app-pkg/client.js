@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
     var useState = react.useState
     var useEffect = react.useEffect
     var useCallback = react.useCallback
+    var useRef = react.useRef
 
     /** 本次插件需要的 ClientContext 服务（与官方 ui-jobs 同风格：服务名，非包名）。 */
     const inject = ['slots', 'locale']
@@ -1122,6 +1123,7 @@ window.__ModuleLoader__.load({
       var taskOpenS = useState({}); var taskOpen = taskOpenS[0]; var setTaskOpen = taskOpenS[1]
       var nodeOpenS = useState({}); var nodeOpen = nodeOpenS[0]; var setNodeOpen = nodeOpenS[1]
       var selS = useState(null); var selId = selS[0]; var setSelId = selS[1]
+      var loadSeq = useRef(0) // 请求序号：会话切换/轮询重叠时只接受最新一次响应
 
       // 样式只注入一次（组件挂载时；卸载不需移除——页面生命周期内复用）
       useEffect(function () { ensureTaskCss() }, [])
@@ -1129,19 +1131,21 @@ window.__ModuleLoader__.load({
       var load = useCallback(function () {
         var q = '/api/tasks?limit=50'
         if (sessionId) q += '&session=' + encodeURIComponent(String(sessionId))
+        var mySeq = ++loadSeq.current
         fetch(baseUrl + q)
           .then(function (r) { return r.json() })
           .then(function (d) {
+            if (mySeq !== loadSeq.current) return // 旧会话/旧轮询晚到：丢弃，不覆盖当前会话数据
             if (!d || d.ok === false) throw new Error((d && d.error) || 'HTTP error')
             setData(d); setErr(null); setLoading(false)
           })
-          .catch(function (e) { setErr(e && e.message ? e.message : String(e)); setLoading(false) })
+          .catch(function (e) { if (mySeq !== loadSeq.current) return; setErr(e && e.message ? e.message : String(e)); setLoading(false) })
       }, [sessionId, baseUrl])
 
       useEffect(function () {
         load()
         var timer = setInterval(load, 10000) // 仅本 tab 激活时运行（组件卸载即清理）
-        return function () { clearInterval(timer) }
+        return function () { clearInterval(timer); loadSeq.current += 1 }
       }, [load])
 
       var FILTERS = [[null, 'filter.all'], ['running', 'status.running'], ['review', 'status.review'], ['succeeded', 'status.succeeded'], ['failed', 'status.failed']]

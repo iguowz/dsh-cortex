@@ -25,6 +25,7 @@ function makeHooks() {
       if (!states[i]) { states[i] = 1; const c = fn(); if (typeof c === 'function') cleanups.push(c) }
     },
     useCallback(fn) { idx++; return fn },
+    useRef(init) { const i = idx++; if (!(i in states)) states[i] = { current: init }; return states[i] },
     begin() { idx = 0; dirty = false },
     get dirty() { return dirty },
     cleanups

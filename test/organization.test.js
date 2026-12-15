@@ -176,9 +176,17 @@ test('任务级组织模式：进行中改判（cortex_probe action:"mode"）—
   const dec = svc.decompose({ task_id: s.taskId, parent_id: 'T0', children: [{ goal: '跑用例', task_type: 'test_plan', capability: ['evaluation'] }] })
   const nid = dec.created[0].id
   assert.equal(svc.store.getNode(s.taskId, nid).probe, undefined, 'standard 下无归属')
-  // 改判为部门：未归属节点补齐归属 + 账本留痕
-  const on = svc.probeApi('mode', { task_id: s.taskId, mode: 'department', by: 'supervisor', reason: '需要治理' })
-  assert.equal(on.ok, true)
+  // 改判为部门：criticalApproval 默认 true → 先挂起待人工批准，批准后才生效/补齐归属/入账本
+  const pendingOn = svc.probeApi('mode', { task_id: s.taskId, mode: 'department', by: 'supervisor', reason: '需要治理' })
+  assert.equal(pendingOn.ok, false, '未批准前不能立即改判')
+  assert.equal(pendingOn.needsApproval, true)
+  assert.ok(pendingOn.requestId, '应生成待批 request')
+  assert.equal(svc.organizationModeOf(s.taskId), 'standard', '挂起期间任务仍为 standard')
+  assert.equal(svc.store.getNode(s.taskId, nid).probe, undefined, '挂起期间不补归属')
+  const approval = await svc.approveCritical(pendingOn.requestId, { note: '同意启用部门治理' }, null)
+  assert.equal(approval.ok, true)
+  assert.equal(approval.result.ok, true)
+  const on = approval.result
   assert.equal(on.mode, 'department')
   assert.equal(svc.store.getNode(s.taskId, nid).probe, 'testing', '改判即补齐归属')
   assert.ok((on.assignments ?? []).length >= 1)
@@ -186,6 +194,11 @@ test('任务级组织模式：进行中改判（cortex_probe action:"mode"）—
   // 归属在 standard 任务上会被拒绝（明确报错而不是静默改字段）
   const s2 = await start(svc, { task_type: 'test_plan', domain: 'testing' }, { organization_mode: 'standard', goal: '标准任务归属' })
   const d2 = svc.decompose({ task_id: s2.taskId, parent_id: 'T0', children: [{ goal: '跑用例', task_type: 'test_plan', capability: ['evaluation'] }] })
+  // department 审批门同时要求 reason（空理由 fail-closed，不生效）
+  const noReason = svc.probeApi('mode', { task_id: s2.taskId, mode: 'department' })
+  assert.equal(noReason.ok, false)
+  assert.match(noReason.error, /缺少理由/)
+  assert.equal(svc.organizationModeOf(s2.taskId), 'standard')
   const denied = svc.probeApi('assign', { task_id: s2.taskId, node_id: d2.created[0].id })
   assert.equal(denied.ok, false)
   assert.match(denied.error, /standard 模式/)
