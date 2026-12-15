@@ -1171,6 +1171,23 @@ test('watchdog: _updateRule 用 updatedAt 乐观并发——暂停/删除后的�
   assert.notEqual(cur.state, 'done')
 })
 
+test('watchdog: _updateRule updatedAt 严格递增——同毫秒/时钟回退也不得复用旧时间戳（CAS 不被旧快照误匹配）', () => {
+  const { watchdog, store } = makeWatchdog()
+  const rule = watchdog.addTask({ target: { workspaceId: 'ws-1' }, schedule: { everySeconds: 300, text: 'x' } })
+  // 构造「当前行 updatedAt 在时钟前方」——等价于同一毫秒内的连续更新（CI 快环境可撞上）
+  const future = new Date(Date.now() + 60000).toISOString()
+  const row = watchdog.getRule(rule.id)
+  store.update('watchdog_rules', { ...row, updatedAt: future })
+  const cur = watchdog.getRule(rule.id)
+  const out = watchdog._updateRule({ ...cur, state: 'paused' })
+  assert.ok(out)
+  assert.ok(Date.parse(out.updatedAt) > Date.parse(future), 'updatedAt 必须严格大于旧值')
+  // 连续两次更新不得得到相同 updatedAt（同毫秒也不碰撞）
+  const out2 = watchdog._updateRule({ ...out, state: 'active' })
+  assert.ok(out2)
+  assert.notEqual(out.updatedAt, out2.updatedAt)
+})
+
 test('watchdog: 评估 LLM await 期间 pause → 不记评估完成/不回注/不写 GoalBar', async () => {
   const events = [{ type: 'user/message', data: {} }]
   const agent = agentStub('s-1', events)
