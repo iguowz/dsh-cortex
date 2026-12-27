@@ -551,6 +551,29 @@ test('watchdog #126: 默认 tickMs 30000 + startTick NaN 禁用（不挂 NaN 定
   assert.equal(w2._timer, null, '禁用后不挂 timer')
 })
 
+test('watchdog DSH 0.4: startTick 优先使用 std:timer 服务并可取消', () => {
+  const dir = mkTmpDir('cortex-wd-std-timer-')
+  const ctx = makeCtx()
+  let scheduledMs = null
+  let cleared = 0
+  const stdTimer = {
+    timeout(_fn, ms) { scheduledMs = ms; return () => { cleared += 1 } }
+  }
+  const legacyTimer = {
+    timeout() { throw new Error('不应读取已迁移的旧 timer 服务键') }
+  }
+  ctx._set('std:timer', stdTimer)
+  ctx._set('timer', legacyTimer)
+  const svc = { store: new JsonlStore(dir), models: [], activeModel: () => null, strongestOf: () => ({ model: { id: 's0', tier: 'L3' } }), recordSCall: () => {}, ctx }
+  const w = new WatchdogService(ctx, { tickMs: 0 }, svc)
+  const dispose = w.startTick(4321)
+  assert.equal(scheduledMs, 4321, '0.4 宿主 timer.timeout 被调用且间隔正确')
+  assert.equal(typeof w._timer, 'function', '保存宿主返回的 disposer')
+  dispose()
+  assert.equal(cleared, 1, 'stop 时通过 cancelTimer 调用 disposer，不泄漏定时器')
+  assert.equal(w._timer, null)
+})
+
 test('watchdog #126: goal mode every——防停摆复注全流程', async () => {
   const events = [{ type: 'user/message', data: {} }]
   const agent = agentStub('s-1', events)
@@ -1103,6 +1126,61 @@ test('watchdog rc.5: UI targets 读取 Session.header/标题投影与快照 head
   } finally {
     ui.stop()
   }
+})
+
+test('watchdog DSH 0.4: 工作区目录来自 environments.mainDirectory，成员按 sessionIds 归属（同目录不串工作区）', async () => {
+  const dir = mkTmpDir('cortex-wd-04-targets-')
+  const ctx = makeCtx()
+  const ws = { id: 'ws-4', title: '环境工作区', defaultEnvironmentId: 'env-4', sessionIds: ['s-1', 's-old'] }
+  const registry = {
+    get: (id) => (String(id) === 'ws-4' ? ws : undefined),
+    list: () => [ws],
+    resolveByPath: async (p) => (p === 'C:/wk/one' ? ws : undefined),
+    environments: { mainDirectory: (id) => (id === 'env-4' ? 'C:/wk/one' : '') }
+  }
+  ctx._set('workspaceRegistry', registry)
+  // 三个会话目录相同：仅 s-1 / s-old 在 ws.sessionIds 内；s-other 不在账本内，0.4 不得按 cwd 误归入
+  const liveSession = { id: 's-1', header: { id: 's-1', cwd: 'C:/wk/one' }, snapshotEvents: () => [{ type: 'session/title', data: { title: '会话一' } }] }
+  const otherSession = { id: 's-other', header: { id: 's-other', cwd: 'C:/wk/one' }, snapshotEvents: () => [] }
+  ctx._set('sessions', { list: () => [liveSession, otherSession] })
+  ctx._set('sessionPersistence', {
+    list: async () => [
+      { header: { id: 's-1', cwd: 'C:/wk/one' } },
+      { header: { id: 's-old', cwd: 'C:/wk/one' } }
+    ]
+  })
+  const svc = new CortexService(ctx, { stateDir: dir, modelsFile: null })
+  const watchdog = new WatchdogService(ctx, { tickMs: 0 }, svc)
+  const ui = createUiServer(svc, { port: 0, watchdog })
+  ui.start()
+  await new Promise((r) => setTimeout(r, 250))
+  const port = ui.status()?.port
+  const getJson = (p) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: p }, (res) => {
+      let b = ''
+      res.on('data', (c) => { b += c })
+      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(b) }); } catch (e) { reject(e) } })
+    }).on('error', reject)
+  })
+  try {
+    const targets = await getJson('/api/watchdog/targets')
+    assert.equal(targets.json.ok, true)
+    const row = targets.json.workspaces.find((w) => w.id === 'ws-4')
+    assert.equal(row.path, 'C:/wk/one', '不再依赖已移除的 Workspace.path')
+    assert.equal(row.sessionCount, 2, '0.4 按 sessionIds 归属，不把同目录的非成员会话算入')
+    assert.deepEqual([...row.sessions].sort(), ['s-1', 's-old'])
+  } finally {
+    ui.stop()
+  }
+  // CLI 工作区列表/会话列表同样显示真实主目录（此前 w.path 在 0.4 恒 undefined）
+  const { createWatchdogHandlers } = await import('../lib/watchdog-cli.js')
+  const handlers = createWatchdogHandlers(watchdog, ctx, null)
+  const listed = await handlers.watchdog('ws list')
+  assert.equal(listed.kind, 'success')
+  assert.ok(listed.text.includes('C:/wk/one') && !listed.text.includes('undefined'), 'CLI ws list 输出主目录')
+  const sessionsOut = await handlers.watchdog('ws sessions ws-4')
+  assert.equal(sessionsOut.kind, 'success')
+  assert.ok(sessionsOut.text.includes('C:/wk/one') && sessionsOut.text.includes('s-old'), 'CLI ws sessions 输出主目录与会话')
 })
 
 test('watchdog: agents.resume 句柄在 stop 时释放——空闲立即释放，运行中等 whenIdle 不打断', async () => {

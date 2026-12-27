@@ -90,8 +90,18 @@ try {
   check('任务级模式随任务下发（默认 standard）', tasks0.tasks[0]?.organizationMode === 'standard', `organizationMode=${tasks0.tasks[0]?.organizationMode}`)
 
   // ② 任务级模式改判（控制台已无全局开关：模式是任务属性）——写路径 + 聚合缓存立即失效
-  const sw = await api('POST', '/api/organization', { action: 'mode', mode: 'department', task_id: task.taskId })
-  check('任务级切到部门模式', sw.status === 200 && sw.json.mode === 'department' && sw.json.taskId === task.taskId, `HTTP ${sw.status} task=${sw.json?.taskId}`)
+  const swPending = await api('POST', '/api/organization', { action: 'mode', mode: 'department', task_id: task.taskId, reason: '测试任务治理' })
+  check('任务级切部门先挂起待批（未批准不生效）',
+    swPending.status === 400 && swPending.json?.needsApproval === true && Boolean(swPending.json?.requestId)
+      && svc.organizationModeOf(task.taskId) === 'standard',
+    `HTTP ${swPending.status} request=${swPending.json?.requestId}`)
+  const swApproved = swPending.json?.requestId
+    ? await api('POST', '/api/organization', { action: 'approve', id: swPending.json.requestId, note: '批准启用部门治理' })
+    : { status: 0, json: null }
+  const sw = { status: swApproved.status, json: swApproved.json?.result ?? null }
+  check('任务级切到部门模式（批准后生效）',
+    swApproved.status === 200 && swApproved.json?.approved === true && sw.json?.mode === 'department' && sw.json?.taskId === task.taskId,
+    `HTTP ${swApproved.status} task=${sw.json?.taskId} approved=${swApproved.json?.approved}`)
   check('全局默认不受任务改判影响（任务属性语义）', svc.organizationMode() === 'standard', `default=${svc.organizationMode()}`)
   const tasks1 = (await api('GET', `/api/tasks?session=http-verify`)).json
   check('写后缓存立即失效（/api/tasks 即时反映部门负载）',

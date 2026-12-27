@@ -42,6 +42,8 @@ The **supervisor** is the host primary model that drives the `cortex_*` tools (e
 
 A condensed log of the capabilities added after the initial release (full per-round evidence lives in `docs/开发任务清单.md`):
 
+- **DSH 0.4 adaptation & runtime diagnostics (v0.5.0)**: compatible with `DSH 0.4.0-rc.1` (range `>=0.4.0-rc.1 <0.5.0-0`); subagents no longer accept `outputSchema` — executors parse JSON from the final assistant text (legacy `structured` reads stay for older hosts); workspace directory, timer and tool scope all go through the compat layer; bundled `cortex-orchestration` and `cortex-structured-json` register through DSH's official `skills` service; `/cortex runtime` and `GET /api/runtime` report skill registration, executor preset and tool/MCP visibility truthfully.
+- **Accepted-state semantics & aggregation performance**: fixed accepted nodes being treated as failed or dropped by global KPI, policy settling, routing samples and compute dependencies, and `JsonlStore.append` no longer lets an explicit `undefined` overwrite primary keys; global KPI, timeline, overview, task-list and capability-matrix aggregation now use single-pass/scalar accumulation (benchmarks on a copy of real state: global report 9.68→3.93ms, 24h timeline 13.90→5.55ms, all-time timeline 90.94→24.20ms).
 - **Organization mode — department probes & governance** (`cortex_probe`, `cortex_start.organization_mode`): the mode is a **task property** (`standard` / `department` / `auto` = engine decides by **difficulty** = max(complexity, scale, risk), threshold `organizationAutoThreshold` 0.75; **an explicit declaration always wins**; domain/capability tags deliberately do **not** count as difficulty signals). Department mode adds 8 built-in probes (append-only custom), **authority tiers P0–P4**, **Rule-First fail-closed governance** (`pass/review/veto`, veto freezes the node **and its downstream**, cleared only by an explicit `lift`), a **hash-chained ledger** (`governance.jsonl`, `verify`-able), **event bus × subscriptions → deterministic to-dos**, **adversarial governance review**, a **critical-op approval chain** (veto-lift / P4 grant / enabling governance suspend until approved), a **probe budget hard quota**, priority dispatch and ROI ranking. Department mode is a **layer on top of standard mode** — it never introduces its own model pool, filter or routing criterion.
 - **Human-in-the-loop**: questions the rules say a human must answer (critical-op approval / veto confirmation / arbitration / human review / supervisor escalation / probe budget) are recorded with options + a suggested action, and on unattended paths the engine **wakes the conversation** so the supervisor asks the user — deduped, batched, delivery recorded; the console deliberately keeps no second to-do inbox (questions are asked in the conversation; data plane `/api/interactions` and `cortex_probe interactions` remain for scripts).
 - **Phase-3 control plane**: admission queue (global + per-task, round-robin), workflow control (`pause`/`resume`/`terminate`/per-node `isolate`), review protocols & prompt templates (versioned, append-only, contract-gap self-check), self-tuning proposals with guardrails + ledger, routing-weight learning, budget rebalancing and audit snapshots — all observable in the console's “Learn chain” tab and reachable from `/cortex control|tune|org|gate|protocols`.
@@ -56,7 +58,7 @@ A condensed log of the capabilities added after the initial release (full per-ro
 
 `dsh plugin` is the supported way: it installs the package into the profile, and because this package declares `dsh.bundle.patch` (= `cordis.patch.yml`), it is **automatically appended to `dsh.profile.bundles`** — enabled on next boot with no manual profile edits.
 
-**Compatibility**: this release (v0.4.1) targets **DSH 0.2.2 – 0.3.0** (`engines.dsh: ">=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`, verified against **0.2.2-rc.5** and **0.3.0-rc.2**). DSH 0.2.2 introduced a **plugin compatibility gate** (an own `engines.dsh` decides alone; otherwise every `@deepseek-ai/dsh-*` peer is checked), and a stale peer range makes the whole bundle **skipped at boot** (no console, no tools). Host-seam differences are normalised in two files: `lib/engine/subagent-bridge.js` (rc.5 reads the `startActivation` request fields flat — the legacy nested request is still attached; `sendMessage`; exact release through `activation.dispose()`, never the whole-tree `drainDescendants` that would kill sibling subagents) and `lib/engine/dsh-compat.js` (0.2.2-rc.5: `Session.events` → `snapshotEvents()/seq`, `sessionPersistence.inspect` → `stat/open('read')`, `agents.resume` returns an `AgentHandle`, `resolveByPath` returns a Promise, `goals.complete/block` require a `GoalRef`, TokenUsage field normalisation, `Session.header` replaces `meta`, titles from `sessionTitle`/the log projection; 0.3.0: `ctx.tools.schemas()` removed → `getAll(scope)` — a PTC root lists only `run_code`, so when bindings are not enumerable the executor keeps its static allow/deny lists; registered session state moves to `ctx.sessionData` → usage reads prefer `session.readonlyView().getState('tokenUsage')` with the legacy `sessionProjections.stateOf` fallback).
+**Compatibility**: this release (v0.5.0) targets **DSH 0.2.2 – 0.4.x** (`engines.dsh: ">=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"`, verified against **0.2.2-rc.5**, **0.3.0-rc.2** and **0.4.0-rc.1**). DSH 0.2.2 introduced a **plugin compatibility gate** (an own `engines.dsh` decides alone; otherwise every `@deepseek-ai/dsh-*` peer is checked), and a stale peer range makes the whole bundle **skipped at boot** (no console, no tools). Host-seam differences are normalised in the compat layer: `lib/engine/subagent-bridge.js` (rc.5 reads the `startActivation` request fields flat — the legacy nested request is still attached; `sendMessage`; exact release through `activation.dispose()`, never the whole-tree `drainDescendants` that would kill sibling subagents; DSH 0.4 removes `outputSchema`, so structured results are parsed from the final text JSON) and `lib/engine/dsh-compat.js` (0.2.2-rc.5: `Session.events` → `snapshotEvents()/seq`, `sessionPersistence.inspect` → `stat/open('read')`, `agents.resume` returns an `AgentHandle`, `resolveByPath` returns a Promise, `goals.complete/block` require a `GoalRef`, TokenUsage field normalisation, `Session.header` replaces `meta`, titles from `sessionTitle`/the log projection; 0.3.0: `ctx.tools.schemas()` removed → `getAll(scope)` — a PTC root lists only `run_code`, so when bindings are not enumerable the executor keeps its static allow/deny lists; registered session state moves to `ctx.sessionData` → usage reads prefer `session.readonlyView().getState('tokenUsage')` with the legacy `sessionProjections.stateOf` fallback; 0.4.0: workspace directory from `environments.mainDirectory`, timer prefers `std:timer`, bundled skills register through the official `skills` service, and default-readonly preset `skill`/web tools are visible per Agent scope).
 
 **From npm (published):**
 
@@ -66,7 +68,7 @@ yarn add dsh-cortex            # or: npm install dsh-cortex
 
 # register it into a DSH profile and boot
 npx @deepseek-ai/dsh plugin --profile web add dsh-cortex
-npx @deepseek-ai/dsh web        # boot — the 13 cortex_* tools are live
+npx @deepseek-ai/dsh web        # boot — the 14 cortex_* tools are live
 ```
 
 **From a local checkout (development):**
@@ -114,6 +116,7 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 | Command | What it does |
 |---|---|
 | `/cortex status` | Engine state: tasks (running), nodes, attempts, policies, models, **discipline status** |
+| `/cortex runtime` | Runtime capability-surface diagnostics: executor preset, bundled-skill registration, tool allowlist and MCP tool visibility (same source as `/api/runtime`) |
 | `/cortex task <id>` | Task tree (profile/strategy/budget/nodes) |
 | `/cortex trace <id>` | Execution trail (attempts + decisions) |
 | `/cortex kpi [id]` | KPI report (global or per task) |
@@ -137,7 +140,7 @@ cortex_start → (cortex_strategy_match) → cortex_decompose T0 → cortex_exec
 ### 3. Console REST (127.0.0.1:8788)
 
 ```
-GET  /api/overview · /api/timeline?hours=all|24|168|720 (6–8760h; spans over 7 days are aggregated per day, response carries bucket=hour|day) · /api/rate · /api/models
+GET  /api/overview · /api/runtime · /api/timeline?hours=all|24|168|720 (6–8760h; spans over 7 days are aggregated per day, response carries bucket=hour|day) · /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
      /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events (SSE live)
      /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
@@ -199,7 +202,7 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 | Dimension | Supported |
 |---|---|
 | Input | text, files (read/glob/grep), **images** (read_image / MCP browser), URLs (web_search/web_fetch, read-only) — also **base64 images** (`data:image/...;base64` or `{image_base64, mime}`) auto-decoded to a real file for the executor |
-| Tools (agent mode) | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`** (read-only, default; override via `executorExtraTools`) + **`mcp__*`** (any configured MCP server — e.g. Playwright screenshots) + `skill` + business-plugin prefixes (default `tssdp_`); **hard-enforced by the bundled `cortex-readonly` DSH agent preset** (no write/edit/shell/subagent) — override `executorAgentPreset` (`null` inherits the parent composition, or a custom preset id) |
+| Tools (agent mode) | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`** (read-only, default; override via `executorExtraTools`) + **`mcp__*`** (any configured MCP server — e.g. Playwright screenshots) + `skill` (loads bundled `cortex-orchestration` / `cortex-structured-json`; registered through DSH's official `skills` service) + business-plugin prefixes (default `tssdp_`); **hard-enforced by the bundled `cortex-readonly` DSH agent preset** (no write/edit/shell/subagent) — override `executorAgentPreset` (`null` inherits the parent composition, or a custom preset id); DSH 0.4 preset tools are visible per Agent scope, so executors default to the static read-only surface + host MCP, and filter precisely by the parent scope when inheriting the parent session |
 | Policy | `mediaPolicy`: `auto` (default — media input forces agent mode + contract), `reject` (explicit fast-fail with diagnosis), `pass_through` (hand to MCP) |
 | Output | structured JSON **+ optional top-level `artifacts` [{path, mime}]** — engine validates existence & magic bytes (png/jpeg/webp/gif/mp4/mp3/wav/pdf); invalid → node `failed` with audit trail |
 | By default denied | write/edit/shell (`pwsh`/`bash`/`run_code`) and re-orchestration (`subagent`/`workflow`/`cortex_*`/…) — an explicit per-node `tool_allow` swaps in a custom allow list for artifact-producing tasks |
@@ -224,13 +227,13 @@ Executors (routed sub-models) are self-contained worker agents. What they can an
 ## Development
 
 ```bash
-npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 603 tests
+npm test                 # node --test (engine/service/ui/watchdog unit + smoke + mocked full flow) — 622 tests
 node scripts/mock-flow-scenario.mjs  # **mocked end-to-end scenario matrix** (success/failure/repair/recovery/governance/interaction/dept-vs-standard parity, 9/9, zero model calls)
 node scripts/org-scenario.mjs        # department probes & governance scenario matrix (incl. per-task organization mode, 17/17, zero model calls)
 node scripts/phase3-scenario.mjs     # phase-3 scenario matrix (queue/control/protocols/self-tune, 6/6, zero model calls)
-node scripts/verify-http-org.mjs     # governance REST end-to-end (incl. the interaction data plane and per-task mode, 40/40)
+node scripts/verify-http-org.mjs     # governance REST end-to-end (incl. the approval gate, the interaction data plane and per-task mode, 41/41)
 node tools/verify-post-restart.mjs   # post-restart self-check (8 checks, incl. JSONL integrity + policy refs + the interaction channel)
-node tools/verify-live.mjs [baseUrl]  # **live-instance self-check** (35 checks, read-only, zero model calls): page markers (removed UI absent, new UI present) + org/interaction/task/control/protocol/self-tune/overview + routing-weights data plane & rendering + **console-language follow (/api/lang + first-paint marker)** + per-task mode fields
+node tools/verify-live.mjs [baseUrl]  # **live-instance self-check** (37 checks, read-only, zero model calls): page markers (removed UI absent, new UI present) + org/interaction/task/control/protocol/self-tune/overview + routing-weights data plane & rendering + **/api/runtime capability surface (skill registration / executor / MCP visibility)** + **console-language follow (/api/lang + first-paint marker)** + per-task mode fields
 node scripts/verify-server.mjs       # isolated console (defaults to a **temporary state dir**, removed on exit; pass CORTEX_VERIFY_STATE_DIR to inspect real data)
 node tools/smoke-ui.mjs              # UI script syntax + SSE + model toggle
 node tools/continuable-smoke.mjs     # host-embedded helper (runContinuableSmoke(ctx,{parent}); not a standalone CLI) — startActivation → sendMessage → release on the current DSH seam
@@ -248,8 +251,10 @@ lib/service.js     CortexService facade (high-level operations behind the tools)
 lib/tools.js       14 agent tools
 lib/cli.js         /cortex command group
 lib/ui-server.js   local web console (127.0.0.1:8788: neumorphic charts / time ranges / SSE live) + watchdog page
-lib/engine/subagent-bridge.js  DSH subagent-seam adapter (0.2.x/0.3 startActivation/sendMessage/activation.dispose; flat request fields)
-lib/engine/dsh-compat.js      DSH host-seam compat layer (session events / token usage state & fields / tool listing / async workspace lookup / resume handle / GoalRef / persisted reads / session titles)
+lib/engine/subagent-bridge.js  DSH subagent-seam adapter (0.2.x/0.3/0.4 startActivation/sendMessage/activation.dispose; flat request fields; 0.4 removes outputSchema → text JSON)
+lib/engine/dsh-compat.js      DSH host-seam compat layer (session events / token usage state & fields / tool listing / workspace directory / async workspace lookup / resume handle / GoalRef / persisted reads / session titles / timer)
+lib/skills.js      bundled-skill loading and registration through DSH's official skills service (frontmatter validation, failure isolation, unload disposal)
+skills/            bundled skills (cortex-orchestration / cortex-structured-json)
 lib/locale.js      console language bridge (DSH General-settings locale; read via settings service or settings.yaml, write via the official settings service)
 lib/watchdog.js    cross-workspace scheduled task injection + goal-loop remediation
 lib/watchdog-cli.js /cortex watchdog command handlers

@@ -499,9 +499,13 @@ await scenario('任务级组织模式（模型选择 / 互不影响 / 改判）'
   // 显式声明优先于 auto
   const forced = await start(svc, '难任务但显式标准', { complexity: 0.95, risk: 0.9 }, { text: 'x' }, 'standard')
   assert(forced.organizationMode.mode === 'standard' && /显式声明/.test(forced.organizationMode.reason), '显式声明优先于 auto 判定')
-  // 改判：进行中把 B 改为部门（补齐归属 + 账本），再切回标准
-  const on = svc.probeApi('mode', { task_id: b.taskId, mode: 'department', by: 'supervisor', reason: '需要治理' })
-  assert(on.ok && svc.store.getNode(b.taskId, nb).probe, '改判即补齐未归属节点归属')
+  // 改判：进行中把 B 改为部门（关键操作审批链：先挂起，批准后生效并补齐归属 + 账本），再切回标准
+  const onPending = svc.probeApi('mode', { task_id: b.taskId, mode: 'department', by: 'supervisor', reason: '需要治理' })
+  assert(onPending.ok === false && onPending.needsApproval === true && Boolean(onPending.requestId), '改判 department 先挂起待批（fail-closed）')
+  assert(svc.organizationModeOf(b.taskId) === 'standard' && !svc.store.getNode(b.taskId, nb).probe, '未批准前不改判、不补归属')
+  const onApproved = await svc.approveCritical(onPending.requestId, { by: 'supervisor', note: '批准启用治理' })
+  const on = onApproved.result
+  assert(onApproved.ok && on?.ok && svc.store.getNode(b.taskId, nb).probe, '批准后改判并补齐未归属节点归属')
   assert(svc.ledgerRows().some((g) => g.kind === 'mode' && g.taskId === b.taskId), '任务级模式变更入账本')
   const off = svc.probeApi('mode', { task_id: b.taskId, mode: 'standard', by: 'supervisor' })
   assert(off.mode === 'standard' && svc.applyGovernance(b.taskId).applied === 0, '切回标准：治理停止介入（历史归属保留）')

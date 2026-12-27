@@ -8,7 +8,8 @@ import assert from 'node:assert/strict'
 import {
   sessionEventsOf, sessionEventsReadOf, sessionEventCountOf, sessionHeaderOf, normalizeTokenUsage, usageFromMeasurement,
   workspaceByPath, unwrapAgentHandle, goalRefOf, cancelTimer, readStoredSessionEvents,
-  storedSessionEventCountOf, sessionTitleOf, toolNamesOf, tokenUsageStateOf
+  storedSessionEventCountOf, sessionTitleOf, toolNamesOf, tokenUsageStateOf,
+  workspaceDirectoryOf, timerOf
 } from '../lib/engine/dsh-compat.js'
 
 test('compat: Session 事件读取兼容旧 .events 与 rc.5 snapshotEvents/seq', () => {
@@ -190,4 +191,30 @@ test('compat: tokenUsage 状态读取——0.3 sessionData 只读视图优先，
   assert.equal(tokenUsageStateOf(ctx02, session02), state, '0.2 回退 sessionProjections.stateOf')
   assert.equal(tokenUsageStateOf({ get: () => undefined }, session02), null)
   assert.equal(tokenUsageStateOf(ctx02, null), null)
+})
+
+test('compat: 工作区主目录——DSH 0.4 读 environments.mainDirectory，旧宿主回退 path', () => {
+  const ws = { id: 'w1', defaultEnvironmentId: 'env-1', title: '环境工作区' }
+  const registry = { environments: { mainDirectory: (id) => (id === 'env-1' ? 'C:/wk/env' : '') } }
+  assert.equal(workspaceDirectoryOf(registry, ws), 'C:/wk/env', '0.4 环境模型读取默认环境主目录')
+  assert.equal(workspaceDirectoryOf(registry, { ...ws, path: 'C:/old' }), 'C:/wk/env', '新模型优先于遗留 path 字段')
+  assert.equal(workspaceDirectoryOf({}, { id: 'w2', path: 'C:/wk/old' }), 'C:/wk/old', '旧宿主回退 workspace.path')
+  assert.equal(workspaceDirectoryOf({ environments: { mainDirectory: () => { throw new Error('ENVIRONMENT_UNKNOWN') } } }, { id: 'w3', defaultEnvironmentId: 'gone', path: 'C:/fallback' }),
+    'C:/fallback', '环境记录缺失时回退旧 path，不抛错')
+  assert.equal(workspaceDirectoryOf(registry, null), null)
+  assert.equal(workspaceDirectoryOf(null, { id: 'w4' }), null, '无目录字段返回 null')
+})
+
+test('compat: 计时器服务——DSH 0.4 的 std:timer 优先，旧 timer 与 ctx.std.timer 可回退', () => {
+  const stdTimer = { timeout() {}, interval() {} }
+  const legacyTimer = { timeout() {}, interval() {} }
+  assert.equal(timerOf({ get: (k) => (k === 'std:timer' ? stdTimer : k === 'timer' ? legacyTimer : null) }), stdTimer,
+    '两个键同时存在时优先 std:timer（0.4 正式键）')
+  assert.equal(timerOf({ get: (k) => (k === 'timer' ? legacyTimer : null) }), legacyTimer, '旧宿主回退 timer')
+  assert.equal(timerOf({ get: () => undefined, std: { timer: stdTimer } }), stdTimer, '无 get 结果时读 ctx.std.timer')
+  assert.equal(timerOf({ timer: legacyTimer }), legacyTimer, '测试桩/旧属性形态回退 ctx.timer')
+  assert.equal(timerOf({ get: (k) => { if (k === 'std:timer') throw new Error('inactive'); return legacyTimer } }), legacyTimer,
+    'std:timer 读取异常时回退 timer，不阻断装载')
+  assert.equal(timerOf(null), null)
+  assert.equal(timerOf({ get: () => undefined }), null, '无计时器服务返回 null（调用方回退原生定时器）')
 })

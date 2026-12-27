@@ -2262,6 +2262,21 @@ test('service: compute 节点——decompose 透传 + 引擎执行 + 依赖父�
   assert.equal(svc.store.get('nodes', wid).resultValue.stats.word_count, 3)
 })
 
+test('service: resolveComputeInput 接受 accepted 依赖结果（验收后重跑不丢数据源）', () => {
+  const svc = makeService()
+  const task = { id: 't-compute-accepted', input: 'fallback' }
+  svc.store.append('nodes', {
+    id: 'T0.1', taskId: task.id, type: 'executor', status: 'accepted',
+    resultValue: { records: [{ id: 1 }, { id: 2 }] }
+  })
+  const node = { taskId: task.id, type: 'compute', depends_on: ['T0.1'], input: null }
+  assert.deepEqual(svc.resolveComputeInput(node, task), { records: [{ id: 1 }, { id: 2 }] },
+    'accepted 与 complete 同为可消费完成结果（旧实现只认 complete → 退回 fallback/空）')
+  // 失败依赖不可消费：仍回退 task.input
+  svc.store.update('nodes', { ...svc.store.getNode(task.id, 'T0.1'), status: 'failed' })
+  assert.equal(svc.resolveComputeInput(node, task), 'fallback', 'failed 依赖不得作为数据源')
+})
+
 test('service: E 级引擎结果自动验收——确定性结果免 A 评审', async () => {
   const svc = makeService()
   svc.store.append('tasks', { id: 't1', status: 'running', goal: 'g', profile: {}, fingerprint: {} })
@@ -2578,6 +2593,38 @@ test('service: 模板指标回环——成败回写/连续失败降级/重启用
   svc.policyMetricsOf(svc.store.get('tasks', 't3'))
   p = svc.store.get('policies', pol.policyId)
   assert.equal(p.metrics.failures, 2, '每任务仅计一次（metricsRecordedAt 幂等）')
+})
+
+test('service: 验收后的 accepted 节点——策略沉淀与路由样本按成功口径（回归：旧实现只认 complete）', () => {
+  const svc = makeService()
+  const parent = { session: { id: 's-accepted', header: {} }, options: {} }
+  const finger = buildFingerprint({ task_type: 'stats', domain: 'test', complexity: 0.3, risk: 0.2, capability: ['statistics'] })
+  svc.store.append('tasks', {
+    id: 't-accepted', status: 'succeeded', goal: '统计任务', quality: 0.92,
+    profile: finger.features, fingerprint: finger.features
+  })
+  svc.store.append('nodes', {
+    id: 'T0.1', taskId: 't-accepted', parentId: 'T0', type: 'executor', status: 'accepted',
+    taskType: 'stats', goal: '执行统计', capabilities: ['statistics'], finalModel: 'deepseek-v4-flash',
+    quality: { overall: 0.92 }, quality_requirement: 0.9
+  })
+  svc.store.append('attempts', {
+    id: 'att-accepted', taskId: 't-accepted', nodeId: 'T0.1', model: 'deepseek-v4-flash', tier: 'L1',
+    status: 'complete', fromCache: false, precheck: false, cost: 0.001, latencyMs: 12
+  })
+  svc.store.append('usage', {
+    id: 'use-accepted', taskId: 't-accepted', nodeId: 'T0.1', role: 'B', kind: 'execute',
+    model: 'deepseek-v4-flash', tier: 'L1', cost: 0.001, tokens: { input: 10, output: 5, cached: 0 }
+  })
+  const settled = svc.settlePolicy({ task_id: 't-accepted', parent })
+  assert.ok(settled.policyId, '成功任务应能沉淀策略')
+  const policy = svc.store.get('policies', settled.policyId)
+  assert.equal(policy.confidence, 1, 'accepted 叶子按成功计，置信度应为 1（旧实现为 0）')
+  assert.equal(policy.decomposition_pattern.length, 1, 'accepted 叶子应进入可复用模板（旧实现为空）')
+  assert.equal(policy.node_policies.length, 1, 'accepted 节点策略不应丢失')
+  const sample = svc.store.load('routing_samples').find((s) => s.taskId === 't-accepted' && s.nodeId === 'T0.1')
+  assert.ok(sample, '应为节点记录路由学习样本')
+  assert.equal(sample.success, 1, 'accepted 节点应记为成功样本（旧实现记 0）')
 })
 test('service: L0→评测用例联动——add/generate 自动登记 + 幂等', async () => {
   const dir = mkTmpDir('cortex-l0ev-')
@@ -4438,11 +4485,42 @@ test('service: 0.3 PTC-only 工具枚举回退到可执行静态白名单（部�
 })
 
 test('service: 评分/评判子代理结果解析——structured 缺失时回退 output 文本 JSON', () => {
-  // 0.3 本部署 structured 捕获常不可用：若只读 result.structured，Gate2/评测已记成本却静默返回 null
+  // DSH 0.4 已移除 structured：若只读 result.structured，Gate2/评测已记成本却静默返回 null
   assert.deepEqual(subagentDimsOf({ structured: { correctness: 0.9 } }), { correctness: 0.9 }, 'structured 优先')
   assert.deepEqual(subagentDimsOf({ output: [{ type: 'text', text: '```json\n{"correctness":0.8,"safety":1}\n```' }] }), { correctness: 0.8, safety: 1 }, 'output 文本 JSON 回退')
   assert.equal(subagentDimsOf({ output: [] }), null, '无输出 → null（不伪造分数）')
   assert.equal(subagentDimsOf(null), null)
+})
+
+test('service: DSH 0.4 Gate2/评判子代理不再发送 outputSchema，并从 output 文本取评分', async () => {
+  const svc = makeService()
+  const dims = { correctness: 0.9, completeness: 0.8, instruction_following: 0.9, consistency: 0.85, groundedness: 0.82, format_validity: 0.95, safety: 1 }
+  const specs = []
+  const subagents = {
+    async startActivation(spec) {
+      specs.push(spec)
+      return {
+        childId: `child-${specs.length}`,
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '```json\n' + JSON.stringify(dims) + '\n```' }] }),
+        dispose: async () => {}
+      }
+    }
+  }
+  svc.ctx = makeContext({ get: (name) => (name === 'subagents' ? subagents : undefined) })
+  const parent = { id: 'parent-g2', session: { id: 's1', header: {} }, options: {} }
+  const node = { id: 'T0.1', taskId: 't-g2', goal: '评分', output_schema: { type: 'object' } }
+  const evaluator = { id: 'deepseek-v4-flash', provider: 'p', tier: 'L1' }
+  const gate = await svc.runGate2Spawn('evaluate', node, parent, evaluator)
+  const judge = await svc.judgeCaseSpawn('judge', node, parent, evaluator)
+  assert.equal(specs.length, 2, '两条子代理路径均应发起调用')
+  for (const spec of specs) {
+    assert.equal('outputSchema' in spec, false, '0.4 契约：顶层无 outputSchema')
+    assert.equal('outputSchema' in spec.request, false, '0.4 契约：嵌套 request 无 outputSchema')
+  }
+  assert.equal(Object.keys(gate).length, 7, 'Gate2 应从 output 文本得到 7 维评分')
+  assert.equal(Object.keys(judge).length, 7, '评判兜底应从 output 文本得到 7 维评分')
+  assert.equal(gate.correctness, 0.9)
+  assert.equal(judge.safety, 1)
 })
 
 test('locale: ctx.profileContext.patchPath 优先于 DSH_PROFILE 默认 profile（非 web profile 回退语言不读错）', async () => {

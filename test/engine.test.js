@@ -70,6 +70,19 @@ test('store: 跨任务同名节点不合并——last-write-wins 仅同 taskId �
   assert.equal(store.getNode('t9', 'T0.1'), null, '无任务 → null')
 })
 
+test('store: append 对显式 undefined 主键/时间也补默认值（不得落盘 undefined id）', () => {
+  const store = new JsonlStore(mkTmpDir('cx-store-id-default-'))
+  const row = store.append('attempts', { id: undefined, createdAt: undefined, taskId: 't1', status: 'failed' })
+  assert.equal(typeof row.id, 'string')
+  assert.ok(row.id.length > 0, '显式 id:undefined 不得覆盖自动生成的 id')
+  assert.equal(typeof row.createdAt, 'string')
+  assert.ok(Number.isFinite(Date.parse(row.createdAt)), 'createdAt 必须是合法时间')
+  assert.equal(store.load('attempts')[0].id, row.id, '内存加载与返回行主键一致')
+  // 重载（新实例）仍能按 id 主键读取，而不是变成 undefined
+  const store2 = new JsonlStore(store.dir)
+  assert.equal(store2.get('attempts', row.id)?.taskId, 't1')
+})
+
 test('fingerprint: 同一画像相似度=1 且三档判定正确', () => {
   const p = { task_type: 'contract_analysis', domain: 'legal', complexity: 0.8, risk: 0.7, language: 'zh', input_tokens: 20000, capability: ['structured_extraction'] }
   const a = buildFingerprint(p)
@@ -709,10 +722,31 @@ test('executor: 执行器工具白名单动态并入 MCP/skill/业务插件（�
   for (const danger of ['write', 'pwsh', 'subagent', 'cortex_decompose', 'workflow']) {
     assert.ok(HIGH_RISK_EXECUTOR_TOOLS.includes(danger), `${danger} 应在高危 deny 列表`)
   }
-  // 枚举失败回退基础集（不阻断）
+  // 枚举失败/宿主根看不到 preset 工具：保留静态只读集（含默认 skill，DSH 0.4 preset 提供），不虚构动态 MCP
   const fallback = executorAllowList({ get: () => { throw new Error('boom') } })
   assert.ok(fallback.includes('read'))
-  assert.ok(!fallback.includes('skill'))
+  assert.ok(fallback.includes('skill'), '默认只读预设的 skill 工具保留（不因 unscoped 枚举缺席被删）')
+  assert.ok(fallback.includes('web_search') && fallback.includes('web_fetch'), '默认只读扩展保留')
+  assert.ok(!fallback.some((n) => n.startsWith('mcp__')), '枚举失败不臆造 MCP 工具')
+  // 作用域视图（DSH 0.4）：显式传 Agent scope，工具按该 scope 可见集合裁剪
+  let seenScope = null
+  const scopedCtx = {
+    get: (name) => (name === 'tools' ? {
+      getAll: (scope) => {
+        seenScope = scope
+        return ['read', 'skill', 'web_search', 'mcp__playwright__navigate'].map((n) => ({ name: n }))
+      }
+    } : undefined)
+  }
+  const scope = { id: 'agent-scope' }
+  const scopedAllow = executorAllowList(scopedCtx, ['tssdp_'], null, scope)
+  assert.equal(seenScope, scope, 'scope 透传到 tools.getAll')
+  assert.ok(scopedAllow.includes('skill') && scopedAllow.includes('mcp__playwright__navigate'))
+  assert.ok(!scopedAllow.includes('web_fetch'), '该 scope 未暴露的 web_fetch 被剔除')
+  // scope 只暴露 read 时：不列出 skill/web/MCP（避免提示拿不到的工具），基础只读集保留
+  const narrowCtx = { get: (name) => (name === 'tools' ? { getAll: () => [{ name: 'read' }] } : undefined) }
+  const narrowAllow = executorAllowList(narrowCtx, ['tssdp_'], null, scope)
+  assert.deepEqual(narrowAllow, ['read', 'glob', 'grep', 'read_image'])
 })
 
 test('executor: prompt 注入 MCP 与插件工具清单（agent 模式调用外部服务）', () => {
@@ -726,6 +760,10 @@ test('executor: prompt 注入 MCP 与插件工具清单（agent 模式调用外�
   const p2 = buildExecutorPrompt(node, { id: 'q', tier: 'L1' })
   assert.ok(!p2.includes('Available MCP tool servers'))
   assert.ok(!p2.includes('prefer over reimplementing'))
+  // skill 可用时提示加载随包结构化技能；不可用时不下发该提示
+  const withSkill = buildExecutorPrompt(node, { id: 'q', tier: 'L1' }, { skillAvailable: true })
+  assert.ok(withSkill.includes('cortex-structured-json'), 'prompt 应指向随包结构化输出技能')
+  assert.ok(p2.includes('cortex-structured-json') === false, 'chat/无 skill 场景不追加技能调用提示')
 })
 
 test('executor: parseJsonText 提取 JSON（围栏/前后缀/非法）', () => {
@@ -950,6 +988,38 @@ test('kpi: 全局聚合', async () => {
   assert.equal(g.tasks.total, 1)
   assert.equal(g.tasks.completed, 1)
   assert.equal(g.strategy.policyReuseRate, 1)
+})
+
+test('kpi: 全局监督杠杆计入 accepted 叶子（与任务级完成口径一致）', async () => {
+  const { globalKpi } = await import('../lib/engine/kpi.js')
+  const dir = mkTmpDir('cortex-kpi-accepted-')
+  const store = new JsonlStore(dir)
+  store.append('tasks', { id: 't1', status: 'succeeded', goal: 'g', profile: {} })
+  store.append('nodes', { id: 'T0.1', taskId: 't1', parentId: 'T0', type: 'executor', status: 'accepted', taskType: 'x', goal: 'g' })
+  // 两次 A 工具调用（非 conversation）→ supervisorLeverage = 已完成叶子 1 / A calls 2
+  store.append('usage', { id: 'u-a1', role: 'A', kind: 'start', cost: 0.001, tokens: { input: 10, output: 5, cached: 0 }, sessionId: 's1' })
+  store.append('usage', { id: 'u-a2', role: 'A', kind: 'review', cost: 0.001, tokens: { input: 10, output: 5, cached: 0 }, sessionId: 's1' })
+  const g = globalKpi(store)
+  assert.equal(g.aCalls, 2)
+  assert.equal(g.supervisorLeverage, 0.5, 'accepted 叶子应计入监督杠杆（旧实现 leafCompleted=0 → 0）')
+})
+
+test('kpi: 全局单遍聚合的 aByKind 与 aByKindOf 逐项一致（优化不改口径）', async () => {
+  const { globalKpi, aByKindOf } = await import('../lib/engine/kpi.js')
+  const dir = mkTmpDir('cortex-kpi-abk-')
+  const store = new JsonlStore(dir)
+  const usage = [
+    { id: 'u1', role: 'A', kind: 'start', cost: 0.02, tier: 'L3', sessionId: 's1' },
+    { id: 'u2', role: 'A', kind: 'conversation', cost: 0.1, tier: 'L2', sessionId: 's1' },
+    { id: 'u3', role: 'A', kind: 'weird', cost: 0.003, tier: 'L1', sessionId: 's2' },
+    { id: 'u4', role: 'A', cost: 0.001, tier: 'L1', sessionId: 's2' },
+    { id: 'u5', role: 'B', kind: 'execute', cost: 0.5, tier: 'L1', sessionId: 's1' }
+  ]
+  for (const u of usage) store.append('usage', u)
+  const g = globalKpi(store)
+  assert.deepEqual(g.aByKind, aByKindOf(store.load('usage')), 'A 构成一致')
+  assert.equal(g.cost.sub, 0.5)
+  assert.equal(g.cost.total, 0.604, '子模型 0.5 + 主模型（s1 取总账 0.1 + s2 明细 0.004）')
 })
 
 // ─────────────────────── 各维度能力评估 ───────────────────────
@@ -1185,6 +1255,8 @@ test('executor: agent 分支 v2——自解析 output 文本 JSON（不依赖宿
   const out = await executeNode({ store, node: { id: 'n1', taskType: 'x', goal: 'g', input: '文本', output_schema: schema, execution_mode: 'agent' }, model: { id: 'm1', provider: 'p1', tier: 'L1' }, parent, ctx: call, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1' })
   // spawn 必须携带有效 AbortSignal（dsh-subagent 直呼 throwIfAborted；无外部信号时内部创建）
   assert.ok(capturedOpts?.signal && typeof capturedOpts.signal.aborted === 'boolean', 'agent 分支应始终传有效 AbortSignal')
+  assert.equal('outputSchema' in capturedOpts, false, 'DSH 0.4 子代理请求不再携带 outputSchema')
+  assert.equal('outputSchema' in capturedOpts.request, false, '嵌套请求同样不携带已移除的 outputSchema')
   assert.equal(out.status, 'complete', '自解析 output 应完成（不依赖 structured 字段）')
   assert.equal(out.value.result, 'ok')
   assert.equal(out.gate0.ok, true)
@@ -1339,13 +1411,14 @@ test('executor: mediaPolicy=reject 明确拒绝诊断；extraTools 白名单注�
   const out = await executeNode({ store, node: { id: 'n', taskType: 'video', input: 'process clip.mp4', output_schema: { type: 'object', additionalProperties: false, properties: { result: {} }, required: ['result'] } }, model: { id: 'm', provider: 'p' }, parent: { session: { id: 's' } }, ctx: { get: () => undefined }, signal: null, promptVersion: 'v1', knowledgeVersion: 'v1', mediaPolicy: 'reject' })
   assert.equal(out.status, 'failed');
   assert.ok(String(out.diagnostic).includes('mediaPolicy=reject'), '诊断应指明媒体策略')
-  // extraTools：仅实际注册的工具并入（未注册剔除不阻断；mcp/skill 常态并入）
+  // extraTools/MCP/skill：宿主根 unscoped 看不到 preset 工具是 DSH 0.4 的正常现象，
+  // 默认只读预设的静态工具面（web_search/web_fetch/skill）必须保留，动态 MCP 按枚举并入。
   const ctx = { get: (n) => (n === 'tools' ? { schemas: () => [{ name: 'web_search' }, { name: 'mcp__playwright__browser_take_screenshot' }, { name: 'skill' }] } : undefined) }
   const allow = executorAllowList(ctx, ['tssdp_'], null)
   assert.ok(allow.includes('web_search'), '只读扩展并入');
   assert.ok(allow.includes('mcp__playwright__browser_take_screenshot'), 'MCP 并入');
   assert.ok(allow.includes('skill'))
-  assert.ok(!allow.includes('web_fetch'), '未注册工具不并入（不报错）')
+  assert.ok(allow.includes('web_fetch'), '无 scope 时保留默认只读扩展（预设实际提供；不因根枚举缺席剔除）')
 });
 test('executor: 模态预检——图片任务+模型无 image 模态 → 确定性失败（不生成）；判定三态', async () => {
   const mkLlm = (modalities) => ({ resolveModelInfo: async () => ({ inputModalities: modalities }) })
@@ -1896,11 +1969,12 @@ test('compute: 契约键归一化/同名 op 直配/规格 op 集合——统计�
   for (const op of ALL_OPS) assert.ok(statKeyNorm(op).length > 0, `op ${op} 应有归一化键`)
 })
 
-test('executor DSH 0.3: getAll 枚举——PTC root 只 run_code 时保留静态白名单/静态 deny；native root 仍按注册过滤', () => {
+test('executor DSH 0.3/0.4: getAll 枚举——PTC root 只 run_code 时保留静态白名单/静态 deny；native 无 scope 保留预设静态面', () => {
   const ptc = { get: (n) => (n === 'tools' ? { getAll: () => [{ name: 'run_code' }] } : undefined) }
   const allowPtc = executorAllowList(ptc, ['tssdp_'])
   assert.ok(allowPtc.includes('read') && allowPtc.includes('web_search') && allowPtc.includes('web_fetch'), 'PTC root 下 program bindings 不可枚举 → 保留静态 allow（基础集+扩展集）')
-  assert.ok(!allowPtc.includes('skill'), '不可枚举时不臆造 skill/mcp 工具')
+  assert.ok(allowPtc.includes('skill'), '默认只读预设提供 skill；不可枚举时不臆造动态 mcp 工具')
+  assert.ok(!allowPtc.some((n) => n.startsWith('mcp__')), '不臆造动态 MCP')
   const denyPtc = executorDenyList(ptc)
   assert.ok(denyPtc.includes('write') && denyPtc.includes('pwsh'), 'PTC root 下 deny 用静态高危清单（仅提示词约束）')
   assert.ok(!denyPtc.includes('run_code'), '保留传输名不进入 deny')
@@ -1913,7 +1987,11 @@ test('executor DSH 0.3: getAll 枚举——PTC root 只 run_code 时保留静态
   assert.ok(!denyNoRoot.includes('run_code'), '静态 deny 仍排除传输名 run_code')
   const native = { get: (n) => (n === 'tools' ? { getAll: () => [{ name: 'read' }, { name: 'write' }, { name: 'web_search' }] } : undefined) }
   const allowNative = executorAllowList(native)
-  assert.ok(allowNative.includes('web_search') && !allowNative.includes('web_fetch'), 'native root 列出真实工具 → 未注册的 web_fetch 剔除')
+  assert.ok(allowNative.includes('web_search') && allowNative.includes('web_fetch') && allowNative.includes('skill'),
+    'native 无 scope：宿主根看不到 preset 工具，保留默认只读预设静态面')
+  const scopedNative = executorAllowList(native, ['tssdp_'], null, { id: 'agent' })
+  assert.ok(scopedNative.includes('web_search') && !scopedNative.includes('web_fetch') && !scopedNative.includes('skill'),
+    'native 带 scope：按该作用域实际可见工具剔除未暴露的扩展/技能')
   assert.deepEqual(executorDenyList(native), ['write'], 'native root 按注册高危过滤')
 })
 

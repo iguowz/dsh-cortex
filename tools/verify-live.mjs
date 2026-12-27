@@ -76,8 +76,15 @@ try {
   const routing = await get('/api/routing')
   // 六维权重来自"已应用"或"样本建议"（建议模式不自动突变 → applied 恒 null 是正常态）
   const w = routing.json?.applied ?? routing.json?.suggestion?.weights ?? null
-  check('/api/routing 六维权重可读', routing.ok && w != null && ['q', 's', 'r', 'c', 'l', 'f'].every((k) => Number.isFinite(Number(w[k]))),
-    `模式 ${routing.json?.mode}｜` + Object.entries(w ?? {}).filter(([, v]) => Number.isFinite(Number(v))).map(([k, v]) => `${k}=${v}`).join(' '))
+  // 新实例/样本不足时本就没有可读权重：此时要求服务给出明确的空样本原因，不能把正常空态误判成回归。
+  const weightKeys = ['q', 's', 'r', 'c', 'l', 'f']
+  const routingOk = routing.ok && (w != null
+    ? weightKeys.every((k) => Number.isFinite(Number(w[k])))
+    : typeof routing.json?.suggestion?.reason === 'string')
+  check('/api/routing 六维权重可读（空样本时给出原因）', routingOk,
+    w != null
+      ? `模式 ${routing.json?.mode}｜` + Object.entries(w).filter(([, v]) => Number.isFinite(Number(v))).map(([k, v]) => `${k}=${v}`).join(' ')
+      : `模式 ${routing.json?.mode} 样本 ${routing.json?.samples ?? 0}｜${routing.json?.suggestion?.reason ?? '无原因'}`)
   // 页面侧由 present 标记（RT_DIM/rtText）守护：权重必须走维度词表渲染，不得直接上屏 JSON 串
   check('页面路由权重走维度词表渲染', page.text.includes('RT_DIM') && page.text.includes('rtText'),
     '渲染函数与维度词表均在页面内')
@@ -86,6 +93,22 @@ try {
     `任务 ${overview.json?.global?.tasks?.total ?? '-'} 模型 ${overview.json?.global?.models?.decisions ?? '-'}`)
   check('全局报表带人工介入口径', overview.json?.global?.interactions != null,
     `待答 ${overview.json?.global?.interactions?.open}`)
+  // 运行时能力面：技能/MCP 是否真被执行器看见（不能只看配置或进程存活）——
+  // 技能服务缺席（旧宿主）时不要求注册，但技能服务可用而随包技能未注册必须判失败。
+  const runtime = await get('/api/runtime')
+  const allow = Array.isArray(runtime.json?.tools?.executorAllow) ? runtime.json.tools.executorAllow : []
+  const allowMcp = allow.filter((name) => String(name).startsWith('mcp__')).length
+  check('/api/runtime 可读（执行器预设 / 技能 / MCP 能力面）',
+    runtime.ok && runtime.json?.skills != null && Array.isArray(runtime.json?.tools?.executorAllow)
+      && typeof runtime.json?.version === 'string',
+    `版本 ${runtime.json?.version} 预设 ${runtime.json?.executorPreset} 技能服务 ${runtime.json?.skills?.serviceAvailable}`)
+  const bundledSkills = runtime.json?.skills?.bundled ?? []
+  const skillsOk = runtime.json?.skills?.serviceAvailable
+    ? bundledSkills.length === 2 && bundledSkills.every((s) => s.registered === true)
+    : bundledSkills.every((s) => s.registered === false)
+  check('随包技能注册状态诚实，执行器可见 skill 且 MCP 与执行器白名单一致',
+    runtime.ok && skillsOk && allow.includes('skill') && allowMcp === (runtime.json?.tools?.mcpCount ?? -1),
+    `随包技能 ${bundledSkills.filter((s) => s.registered).length}/${bundledSkills.length} 已注册｜允许集含 skill=${allow.includes('skill')} MCP=${allowMcp}/${runtime.json?.tools?.mcpCount ?? 0}`)
   // 界面语言：数据面给"当前语言 + 可写性"，页面首屏按同一值渲染（不得各说各话）
   const lang = await get('/api/lang')
   check('/api/lang 可读（语言 + 可写性）', lang.ok && 'value' in (lang.json ?? {}) && typeof lang.json?.writable === 'boolean',

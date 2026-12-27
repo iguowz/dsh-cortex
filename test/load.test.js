@@ -140,6 +140,21 @@ test('插件契约与装载（apply 注册 13 工具 + /cortex 命令 + 心跳�
   assert.ok(heartbeat.models.includes('deepseek-v4-flash'))
 })
 
+test('插件契约: 随包 skills 经 DSH 官方 skills 服务注册（卸载随 effect 回收）', async () => {
+  const stateDir = mkTmpDir('cortex-plugin-skills-')
+  const registered = []
+  const skillSvc = {
+    register(skill) {
+      registered.push(skill)
+      return () => { skill._disposed = true }
+    }
+  }
+  const ctx = makeMockCtx(stateDir, (name) => (name === 'skills' ? skillSvc : undefined))
+  await (await import(PLUGIN_URL)).apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
+  assert.deepEqual(registered.map((s) => s.name), ['cortex-orchestration', 'cortex-structured-json'])
+  assert.ok(registered.every((s) => s.source === 'bundled' && s.content.length > 0))
+})
+
 test('插件契约: webserver/index-inject 发布 __CORTEX_CFG__.uiPort（不再硬编码 8788）', async () => {
   const stateDir = mkTmpDir('cortex-inject-')
   const mod = await import(PLUGIN_URL)

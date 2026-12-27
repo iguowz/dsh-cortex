@@ -32,7 +32,9 @@ test('bridge: runSpawn 组包 startActivation（provider/label/request/signal/de
   }
   const out = await runSpawn(svc, ctxWith(), {
     label: 'cortex:n1', prompt: 'do it', parent: { id: 'p1' }, signal,
-    agentOptions: { model: 'm1', maxTokens: 4096 }, maxDepth: 2
+    agentOptions: { model: 'm1', maxTokens: 4096 }, maxDepth: 2,
+    // DSH 0.4 已移除子代理 outputSchema；即使调用方仍传入，桥接层也不得下发
+    outputSchema: { type: 'object', properties: { result: { type: 'string' } } }
   })
   assert.equal(spec.provider, 'spawn', '默认 spawn 后端')
   assert.equal(spec.label, 'cortex:n1', '标签透传（可追溯节点）')
@@ -41,7 +43,8 @@ test('bridge: runSpawn 组包 startActivation（provider/label/request/signal/de
   assert.deepEqual(spec.request.prompt, [{ type: 'text', text: 'do it' }], '文本提示词转 ContentBlock')
   assert.deepEqual(spec.request.agentOptions, { model: 'm1', maxTokens: 4096 }, '模型/预算透传')
   assert.equal(spec.request.maxDepth, 2, '深度上限透传（旧宿主 request 嵌套）')
-  assert.equal(spec.request.outputSchema, undefined, '未给 schema 时不塞 undefined 字段')
+  assert.equal('outputSchema' in spec, false, 'DSH 0.4 请求顶层不得携带 outputSchema')
+  assert.equal('outputSchema' in spec.request, false, '旧宿主嵌套 request 同样不得携带 outputSchema')
   // rc.5 回归防线：startActivation 直接读 spec.parent/spec.prompt/spec.agentOptions/spec.maxDepth（平铺），
   // 只给嵌套 request 会报 "Cannot read properties of undefined (reading 'id')"（实机 qwen4 agent 叶子 12ms 失败）
   assert.equal(spec.parent.id, 'p1', 'rc.5 平铺 parent')

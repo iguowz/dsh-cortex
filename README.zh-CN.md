@@ -41,6 +41,8 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 
 初始版本之后新增能力的浓缩记录（逐轮证据见 `docs/开发任务清单.md`）：
 
+- **DSH 0.4 适配与运行时诊断（v0.5.0）**：兼容 `DSH 0.4.0-rc.1`（范围 `>=0.4.0-rc.1 <0.5.0-0`）；子代理不再接收 `outputSchema`，执行器从最终 assistant 文本解析 JSON（保留旧 `structured` 读取兼容）；工作区目录、计时器、工具作用域统一走兼容层；随包 `cortex-orchestration` 与 `cortex-structured-json` 经 DSH 官方 `skills` 服务注册；`/cortex runtime` 与 `GET /api/runtime` 如实报告技能注册、执行器预设、工具/MCP 可见性。
+- **流程口径与聚合性能**：修复验收后 `accepted` 节点在全局 KPI、策略沉淀、路由样本、compute 依赖中被当作失败/丢弃的问题，`JsonlStore.append` 不再被显式 `undefined` 覆盖主键；全局 KPI、时间线、总览、任务列表与能力矩阵聚合改为单遍/标量累计（复制真实状态基准：全局报表 9.68→3.93ms、24h 时间线 13.90→5.55ms、全量时间线 90.94→24.20ms）。
 - **组织模式——部门探针与治理**（`cortex_probe`、`cortex_start.organization_mode`）：模式是**任务属性**（`standard` / `department` / `auto` = 引擎按**难度**判定 = max(复杂度, 规模, 风险)，阈值 `organizationAutoThreshold` 0.75；**显式声明优先**；领域/能力标签**刻意不计入**难度）。部门模式叠加 8 个内置探针（自定义只增不改不删）、**授权档 P0–P4**、**Rule-First fail-closed 治理**（`pass/review/veto`，否决冻结节点**及其下游**，仅显式 `lift` 可解）、**哈希链账本**（可 `verify`）、**事件总线 × 订阅 → 确定性待办**、**对抗治理复核**、**关键操作批准链**、**探针预算硬配额**、派遣优先级与 ROI 排名。部门模式是**标准模式之上的一层**——不引入自己的模型池、过滤或路由口径。
 - **人工介入**：规则要求"人必须回答"的问题（关键操作待批/否决确认/冲突裁决/人工审核/主模型深挖/部门预算）连同选项与建议动作登记，无人值守时引擎**主动唤起对话**让主模型提问——去重、合并、投递留痕；控制台刻意不设第二处待办入口（问题在对话里问，`/api/interactions` 与 `cortex_probe interactions` 仍供脚本消费）。
 - **阶段三控制面**：准入队列（全局 + 单任务、轮转发号）、工作流控制（`pause`/`resume`/`terminate`/单节点 `isolate`）、审查协议与提示模板（版本化、追加式、契约缺口自检）、自优化建议（护栏 + 台账）、路由权重学习、预算再平衡与审计快照——控制台「学习链」可见，`/cortex control|tune|org|gate|protocols` 可达。
@@ -55,7 +57,7 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 
 `dsh plugin` 是受支持的方式：它把本包安装到 profile，且因为本包声明了 `dsh.bundle.patch`（=`cordis.patch.yml`），会被**自动追加到 `dsh.profile.bundles`**——下次启动即生效，无需手动编辑任何 profile 文件。
 
-**兼容性**：本版本（v0.4.1）面向 **DSH 0.2.2 – 0.3.0**（`engines.dsh: ">=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"`，已在 **0.2.2-rc.5** 与 **0.3.0-rc.2** 实机核验）：0.2.2 起插件受**兼容门**校验（有 `engines.dsh` 时它单独裁决，否则逐条比对 `@deepseek-ai/dsh-*` peer），旧版 peer 声明会被启动时**跳过装载**（控制台不监听、工具全缺席）。宿主接缝两代差异统一收敛在兼容层：`lib/engine/subagent-bridge.js`（`startActivation` 请求字段 rc.5 平铺 + 旧宿主嵌套 request；`sendMessage`；按 `activation.dispose()` 精确释放，不再使用会误杀同父子代理的整树 `drainDescendants`）与 `lib/engine/dsh-compat.js`（0.2.2-rc.5：`Session.events` → `snapshotEvents()/seq`、`sessionPersistence.inspect` → `stat/open('read')`、`agents.resume` 返回 `AgentHandle`、`resolveByPath` 返回 Promise、`goals.complete/block` 需 `GoalRef`、TokenUsage 字段归一化、`Session.header` 取代 `meta`、标题从 `sessionTitle`/日志投影读取；0.3.0：`ctx.tools.schemas()` 移除 → `getAll(scope)`（PTC root 只列 `run_code`，program bindings 不可枚举时执行器保留静态白名单/静态 deny）、注册会话状态迁入 `ctx.sessionData` → 用量读取优先 `session.readonlyView().getState('tokenUsage')`，旧 `sessionProjections.stateOf` 回退）。
+**兼容性**：本版本（v0.5.0）面向 **DSH 0.2.2 – 0.4.x**（`engines.dsh: ">=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"`，已在 **0.2.2-rc.5**、**0.3.0-rc.2** 与 **0.4.0-rc.1** 核验）：0.2.2 起插件受**兼容门**校验（有 `engines.dsh` 时它单独裁决，否则逐条比对 `@deepseek-ai/dsh-*` peer），旧版 peer 声明会被启动时**跳过装载**（控制台不监听、工具全缺席）。宿主接缝差异统一收敛在兼容层：`lib/engine/subagent-bridge.js`（`startActivation` 请求字段 rc.5 平铺 + 旧宿主嵌套 request；`sendMessage`；按 `activation.dispose()` 精确释放，不再使用会误杀同父子代理的整树 `drainDescendants`；DSH 0.4 移除 `outputSchema`，改由最终文本 JSON 解析）与 `lib/engine/dsh-compat.js`（0.2.2-rc.5：`Session.events` → `snapshotEvents()/seq`、`sessionPersistence.inspect` → `stat/open('read')`、`agents.resume` 返回 `AgentHandle`、`resolveByPath` 返回 Promise、`goals.complete/block` 需 `GoalRef`、TokenUsage 字段归一化、`Session.header` 取代 `meta`、标题从 `sessionTitle`/日志投影读取；0.3.0：`ctx.tools.schemas()` 移除 → `getAll(scope)`（PTC root 只列 `run_code`，program bindings 不可枚举时执行器保留静态白名单/静态 deny）、注册会话状态迁入 `ctx.sessionData` → 用量读取优先 `session.readonlyView().getState('tokenUsage')`，旧 `sessionProjections.stateOf` 回退；0.4.0：工作区目录读 `environments.mainDirectory`、计时器优先 `std:timer`、随包技能经官方 `skills` 服务注册、默认只读预设的 `skill`/web 工具按 Agent scope 可见）。
 
 **从 npm 安装（已发布）：**
 
@@ -113,6 +115,7 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 | 命令 | 说明 |
 |---|---|
 | `/cortex status` | 引擎状态：任务（含 running）、节点、尝试、策略、模型、**编排纪律状态** |
+| `/cortex runtime` | 运行时能力面诊断：执行器预设、随包技能注册状态、工具允许集与 MCP 工具可见性（与 `/api/runtime` 同源） |
 | `/cortex task <id>` | 任务树（画像/策略/预算/节点树） |
 | `/cortex trace <id>` | 执行轨迹（attempt + decision） |
 | `/cortex kpi [id]` | KPI 报表（全局或单任务） |
@@ -138,7 +141,7 @@ cortex_start →（可选 cortex_strategy_match）→ cortex_decompose T0 → co
 ### 3. 控制台 REST（127.0.0.1:8788）
 
 ```
-GET  /api/overview · /api/timeline?hours=all|24|168|720（6–8760h；跨度 > 7 天自动按天聚合，响应带 bucket=hour|day）· /api/rate · /api/models
+GET  /api/overview · /api/runtime · /api/timeline?hours=all|24|168|720（6–8760h；跨度 > 7 天自动按天聚合，响应带 bucket=hour|day）· /api/rate · /api/models
      /api/matrix · /api/evaluations · /api/eval-cases · /api/capabilities
      /api/evaluate/status · /api/task/<id> · /api/tasks?limit&session · /api/events（SSE 实时）
      /api/organization[?dispatch=<taskId>] · /api/interactions · /api/control
@@ -199,7 +202,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 | 维度 | 支持 |
 |---|---|
 | 输入 | 文本、文件（read/glob/grep）、**图片**（read_image / MCP 浏览器）、URL（web_search/web_fetch，只读）——另支持 **base64 图片**（`data:image/...;base64` 或 `{image_base64, mime}`）自动解码落盘给执行器 |
-| 工具（agent 模式） | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`**（只读，缺省；`executorExtraTools` 可覆写）+ **`mcp__*`**（任意已配 MCP——如 Playwright 截图）+ `skill` + 业务插件前缀（缺省 `tssdp_`）；由随包 `cortex-readonly` DSH agent preset **硬隔离**（无 write/edit/shell/子代理）——`executorAgentPreset` 可覆写（`null` 继承父会话 composition，或自定义 preset id） |
+| 工具（agent 模式） | `read` `glob` `grep` `read_image` + **`web_search`/`web_fetch`**（只读，缺省；`executorExtraTools` 可覆写）+ **`mcp__*`**（任意已配 MCP——如 Playwright 截图）+ `skill`（加载随包 `cortex-orchestration` / `cortex-structured-json`；经 DSH 官方 `skills` 服务注册）+ 业务插件前缀（缺省 `tssdp_`）；由随包 `cortex-readonly` DSH agent preset **硬隔离**（无 write/edit/shell/子代理）——`executorAgentPreset` 可覆写（`null` 继承父会话 composition，或自定义 preset id）；DSH 0.4 的 preset 工具按 Agent scope 可见，执行器默认保留只读静态面与宿主 MCP，继承父会话时按父 scope 精确过滤 |
 | 媒体策略 | `mediaPolicy`：`auto`（缺省——媒体输入强制 agent 模式+契约）/ `reject`（明确快速失败+诊断）/ `pass_through`（交给 MCP） |
 | 输出 | 结构化 JSON + **可选顶层 `artifacts` [{path, mime}]**——引擎校验存在性与魔数（png/jpeg/webp/gif/mp4/mp3/wav/pdf）；非法 → 节点 failed 且留痕 |
 | 默认拒绝 | 写文件/执行（`write`/`edit`/`pwsh`/`bash`/`run_code`）与二次编排（`subagent`/`workflow`/`cortex_*` 等）——产物类任务可用节点级 `tool_allow` 显式换入白名单 |
@@ -221,13 +224,13 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 ## 开发与测试
 
 ```bash
-npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——603 个
+npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——622 个
 node scripts/mock-flow-scenario.mjs        # **Mock 完整流程场景矩阵**（成功/失败/修正/恢复/治理/介入/部门×标准同构，9/9，零模型调用）
 node scripts/org-scenario.mjs              # 部门探针与治理场景矩阵（含任务级组织模式，17/17，零模型调用）
 node scripts/phase3-scenario.mjs           # 阶段三场景矩阵（队列/控制/协议/自优化，6/6，零模型调用）
-node scripts/verify-http-org.mjs           # 治理 REST 端到端（含人工介入数据面与任务级模式，40/40）
+node scripts/verify-http-org.mjs           # 治理 REST 端到端（含审批门、人工介入数据面与任务级模式，41/41）
 node tools/verify-post-restart.mjs         # 重启后自检（8 项：含 JSONL 完整性/策略引用/学习链实体/人工介入通道）
-node tools/verify-live.mjs [baseUrl]       # **实时实例自检**（35 项，只读零模型调用）：页面标记（已下线 UI 不出现、新 UI 存在）+ 组织/介入/任务/控制/协议/自优化/总览 + 路由权重数据面与页面渲染 + **控制台语言跟随（/api/lang + 首屏标记）** + 任务级模式字段
+node tools/verify-live.mjs [baseUrl]       # **实时实例自检**（37 项，只读零模型调用）：页面标记（已下线 UI 不出现、新 UI 存在）+ 组织/介入/任务/控制/协议/自优化/总览 + 路由权重数据面与页面渲染 + **/api/runtime 运行时能力面（技能注册/执行器/MCP 可见性）** + **控制台语言跟随（/api/lang + 首屏标记）** + 任务级模式字段
 node scripts/verify-server.mjs             # 隔离控制台（缺省**临时状态目录**、退出即删；要看真实数据需显式传 CORTEX_VERIFY_STATE_DIR）
 node tools/smoke-ui.mjs                    # 页面脚本语法 + SSE + 模型启停
 node tools/continuable-smoke.mjs           # 宿主内嵌辅助（runContinuableSmoke(ctx,{parent})，非独立 CLI）——当前 DSH 接缝下的 startActivation → sendMessage → 释放
@@ -245,8 +248,10 @@ lib/service.js     CortexService 门面（工具背后高层操作）
 lib/tools.js       14 个智能体工具
 lib/cli.js         /cortex 命令组
 lib/ui-server.js   本地 Web 控制台（127.0.0.1:8788，拟态图表/时间维度/SSE 实时）+ 看门狗管理页
-lib/engine/subagent-bridge.js  DSH 子代理接缝适配（0.2.x/0.3 startActivation/sendMessage/activation.dispose ↔ 引擎"一次性/continuable"语义；请求字段平铺）
-lib/engine/dsh-compat.js       DSH 宿主接缝兼容层（Session 事件/用量状态与字段/工具名枚举/工作区异步解析/resume 句柄/GoalRef/持久化读取/会话标题）
+lib/engine/subagent-bridge.js  DSH 子代理接缝适配（0.2.x/0.3/0.4 startActivation/sendMessage/activation.dispose ↔ 引擎"一次性/continuable"语义；请求字段平铺；0.4 移除 outputSchema 改文本 JSON）
+lib/engine/dsh-compat.js       DSH 宿主接缝兼容层（Session 事件/用量状态与字段/工具名枚举/工作区目录/工作区异步解析/resume 句柄/GoalRef/持久化读取/会话标题/计时器）
+lib/skills.js      随包技能装载与 DSH 官方 skills 服务注册（frontmatter 校验、失败隔离、卸载回收）
+skills/            随包技能（cortex-orchestration / cortex-structured-json）
 lib/locale.js      控制台语言桥（DSH 通用设置的 locale；读设置服务或 settings.yaml，写走官方设置服务）
 lib/watchdog.js    跨工作区定时任务注入 + 目标循环干预（remedy）
 lib/watchdog-cli.js /cortex watchdog 命令处理器
