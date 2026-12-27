@@ -11,7 +11,7 @@ import { CortexService } from '../lib/service.js'
 import { createUiServer } from '../lib/ui-server.js'
 import {
   rasciOf, eisenhowerOf, moscowOf, wsjfOf, nodeTiming, taskTiming,
-  displayTaskStatus, resultSummary, nodeView, inputSummary, downstreamCountOf
+  displayTaskStatus, resultSummary, nodeView, inputSummary, downstreamCountOf, subtaskSummaryOf
 } from '../lib/engine/task-view.js'
 
 // 临时状态目录登记与清理：mkdtempSync 创建的目录在测试文件结束时统一删除——
@@ -250,6 +250,29 @@ test('api: /api/tasks 会话过滤 + summary + 节点投影 + CORS', async () =>
     const limited = await httpGetJson(8801, '/api/tasks?limit=1')
     assert.equal(limited.body.tasks.length, 1, 'limit 截断')
 
+    // 悬停卡片轻量视图：只返回子任务概要，不混入完整节点投影/会话外任务
+    const hover = await httpGetJson(8801, '/api/tasks?session=sess-1&view=summary')
+    assert.equal(hover.status, 200)
+    assert.equal(hover.body.tasks.length, 1, 'summary 仍按会话过滤')
+    const hs = hover.body.tasks[0]
+    assert.equal(hs.id, 'task-view-1')
+    assert.equal(hs.goal, '任务A')
+    assert.deepEqual(hs.progress, { done: 1, total: 1 }, 'done 只统计 complete/accepted，根节点不计入')
+    assert.equal(hs.nodes.length, 1, '只返回非根子任务')
+    assert.equal(hs.nodes[0].id, 'T0.1')
+    assert.equal(hs.nodes[0].goal, '子任务A')
+    assert.equal(hs.nodes[0].model, 'Qwen3.8-9B-GGUF')
+    for (const heavy of ['result', 'resultView', 'failureReason', 'outputSchema', 'rasci', 'moscow', 'eisenhower', 'wsjf']) {
+      assert.equal(Object.hasOwn(hs.nodes[0], heavy), false, `summary 子任务不携带重字段 ${heavy}`)
+    }
+    assert.equal(Object.hasOwn(hs, 'nodes'), true, '概要携带轻量子任务列表')
+    assert.equal(Object.hasOwn(hs, 'summary'), false, '概要分支不返回完整任务汇总负载')
+    assert.equal(Object.hasOwn(hs, 'score'), false, 'summary 不返回完整任务评分字段集合')
+    const hoverEmpty = await httpGetJson(8801, '/api/tasks?session=sess-2&view=summary')
+    assert.equal(hoverEmpty.body.tasks[0].progress.total, 0, '无子任务任务返回 0')
+    const hoverNone = await httpGetJson(8801, '/api/tasks?session=no-such&view=summary')
+    assert.deepEqual(hoverNone.body.tasks, [], '无匹配会话返回空列表')
+
     // CORS：回环 origin 回显；非回环 origin 不回显
     const okCors = await httpGetJson(8801, '/api/tasks', { Origin: 'http://127.0.0.1:3080' })
     assert.equal(okCors.headers['access-control-allow-origin'], 'http://127.0.0.1:3080', '回环 origin 回显')
@@ -258,6 +281,27 @@ test('api: /api/tasks 会话过滤 + summary + 节点投影 + CORS', async () =>
   } finally {
     ui.stop()
   }
+})
+
+/** 悬停卡片概要用纯函数（无 HTTP）：根节点排除 + 轻量字段 + 状态口径。 */
+test('subtaskSummaryOf：子任务概要只含轻量字段且排除根节点', () => {
+  const task = { id: 'task-h', status: 'review', goal: '概要任务', createdAt: '2026-01-01T00:00:00Z' }
+  const nodes = [
+    { id: 'T0', parentId: null, path: 'T0', depth: 0, goal: '根', status: 'decomposed', type: 'planning' },
+    { id: 'T0.1', parentId: 'T0', path: 'T0.1', depth: 1, goal: '已完成', status: 'complete', finalModel: 'm1', resultValue: { secret: true }, failureReason: 'x' },
+    { id: 'T0.2', parentId: 'T0', path: 'T0.2', depth: 1, goal: '已验收', status: 'accepted', type: 'compute' },
+    { id: 'T0.3', parentId: 'T0', path: 'T0.3', depth: 1, goal: '执行中', status: 'running' }
+  ]
+  const s = subtaskSummaryOf(task, nodes)
+  assert.equal(s.id, 'task-h')
+  assert.equal(s.status, 'review')
+  assert.equal(s.goal, '概要任务')
+  assert.deepEqual(s.progress, { done: 2, total: 3 })
+  assert.deepEqual(s.nodes.map((n) => n.id), ['T0.1', 'T0.2', 'T0.3'])
+  assert.deepEqual(Object.keys(s.nodes[0]).sort(), ['depth', 'goal', 'id', 'model', 'parentId', 'path', 'status', 'type'].sort())
+  assert.equal(Object.hasOwn(s.nodes[0], 'resultValue'), false, '不携带产出正文')
+  assert.equal(Object.hasOwn(s, 'score'), false, '不携带完整任务评分')
+  assert.deepEqual(subtaskSummaryOf(task, null).progress, { done: 0, total: 0 }, '空节点容错')
 })
 
 /** 带 method/headers 的请求（DELETE 用）。 */

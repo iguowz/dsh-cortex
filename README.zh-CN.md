@@ -48,6 +48,7 @@ Cortex 是一个 [DeepSeek-Harness](https://npmjs.com/package/@deepseek-ai/dsh) 
 - **阶段三控制面**：准入队列（全局 + 单任务、轮转发号）、工作流控制（`pause`/`resume`/`terminate`/单节点 `isolate`）、审查协议与提示模板（版本化、追加式、契约缺口自检）、自优化建议（护栏 + 台账）、路由权重学习、预算再平衡与审计快照——控制台「学习链」可见，`/cortex control|tune|org|gate|protocols` 可达。
 - **控制台语言跟随 DSH 通用设置**：`lib/locale.js` 读宿主 `locale` 偏好（设置服务优先、`settings.yaml` 只读回退），写回走官方设置服务；页头按钮即切换，所有已开控制台经 SSE 跟随（并有存储事件/心跳兜底，宿主事件缺失也不会静默卡住页面），首屏即带语言。会话「任务」面板注册**一份 `cortex` 词典（中英）**，全部标签/状态/按钮走它。
 - **控制台瘦身**：全局组织模式切换**与**「默认模式」徽标一并下线（模式按任务，任务行仍标自己的模式徽标）、「需你操作」块下线；其余面板（探针/责任分工/授权档/账本/待办优先级/待办与待批/回报率/学习链/L0/评测）统一业务措辞，不出现框架名与原始 JSON。
+- **子任务概要（悬停卡片 + 右侧会话面板）**：同时复用 DSH 官方 `sidebar.session.row.hover` 槽位与 `conversation.session.panel.section` 分区槽位——会话列表悬停卡片显示最多 3 个相关子任务并限制卡片高度（单行省略 + 剩余数量提示），右侧「会话面板」新增「子任务」分区（全部子任务在限高列表内滚动查看，支持区域内部收起/展开，10s 刷新）；均展示任务目标、完成进度与按执行中/失败/待执行/完成排序的子任务，使用官方面板行标记与主题 token，数据走轻量 `GET /api/tasks?session=<id>&view=summary`，无任务/请求失败静默不占位，文案与主题跟随 DSH 中英与亮暗设置。
 - **质量与路由深度**：Gate3.5 红队复核、各维度能力画像（`dims_profile`，EMA，评测与生产 Gate2/评审双路回写）、**漂移监控**（自动路由降权）、性价比 + Pareto 前沿、静态基准重置、生效价覆盖（三级优先级）、L1/L2/L3 缓存、`type:"compute"` 引擎确定性统计、**L0 确定性工具库**（运行时生成 + 沙箱校验后入库）。
 - **可维护性**：抽出 `lib/engine/util.js` 收敛 9 组重复实现；浏览器 bundle 的界面文案集中到一份词典（回归用例禁止 bundle 内写死中文）；带证据清理死导出/死样式/无用脚本。
 
@@ -224,7 +225,7 @@ GET  /watchdog · /api/watchdog/rules|runs?limit=50|targets|windows   （看门�
 ## 开发与测试
 
 ```bash
-npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——622 个
+npm test                                   # node --test（引擎/服务/UI/看门狗单元 + 冒烟 + Mock 全流程）——628 个
 node scripts/mock-flow-scenario.mjs        # **Mock 完整流程场景矩阵**（成功/失败/修正/恢复/治理/介入/部门×标准同构，9/9，零模型调用）
 node scripts/org-scenario.mjs              # 部门探针与治理场景矩阵（含任务级组织模式，17/17，零模型调用）
 node scripts/phase3-scenario.mjs           # 阶段三场景矩阵（队列/控制/协议/自优化，6/6，零模型调用）

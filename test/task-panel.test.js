@@ -102,8 +102,173 @@ test('client: 控制台端口来自宿主注入的 __CORTEX_CFG__（不再硬编
   const { slots } = loadBundle(t, { window: { __CORTEX_CFG__: { uiPort: 8799 } } })
   const tab = slots.find((s) => s.o.id === 'cortex-tasks')
   assert.equal(tab.o.inject('s1').baseUrl, 'http://127.0.0.1:8799', '任务面板 baseUrl 使用注入端口')
+  const hover = slots.find((s) => s.o.id === 'cortex-subtasks')
+  assert.ok(hover, 'sidebar.session.row.hover 注册 cortex-subtasks')
+  assert.equal(hover.o.name, 'sidebar.session.row.hover', '复用官方 Session 悬停卡片槽位')
+  assert.equal(hover.o.order, 30, '排在官方 schedule/forge hover 之后')
+  assert.equal(hover.o.inject().baseUrl, 'http://127.0.0.1:8799', '悬停概要 baseUrl 同样使用注入端口')
+  const panel = slots.find((s) => s.o.id === 'cortex-subtasks-panel')
+  assert.ok(panel, 'conversation.session.panel.section 注册 cortex-subtasks-panel')
+  assert.equal(panel.o.name, 'conversation.session.panel.section', '复用官方右侧会话面板分区槽位')
+  assert.equal(panel.o.order, 150, '环境(0)/变更请求(100)之后、子智能体(200)之前')
+  assert.equal(panel.o.label(), '子任务', '分区标题走 i18n（中文兜底）')
+  assert.equal(panel.o.inject('s1').sessionId, 's1', '分区注入当前会话 id')
+  assert.equal(panel.o.inject('s1').baseUrl, 'http://127.0.0.1:8799', '分区 baseUrl 使用注入端口')
   const zero = loadBundle(t, { window: { __CORTEX_CFG__: { uiPort: 0 } } })
   assert.equal(zero.slots.find((s) => s.o.id === 'cortex-tasks').o.inject('s1').baseUrl, 'http://127.0.0.1:8788', 'uiPort=0/缺失回退默认 8788')
+})
+
+/** 悬停概要负载：5 个子任务（混合状态）+ 根节点（应由服务端投影排除，这里一并验证前端容错）。 */
+function hoverPayload() {
+  return {
+    ok: true,
+    tasks: [{
+      id: 'task-hover-1', status: 'running', goal: '悬停概要任务', createdAt: '2026-01-01T00:00:00.000Z',
+      progress: { done: 2, total: 5 },
+      nodes: [
+        { id: 'T0.1', path: 'T0.1', depth: 1, parentId: 'T0', goal: '已完成的第一项', status: 'complete', type: 'executor', model: 'deepseek-v4-flash' },
+        { id: 'T0.2', path: 'T0.2', depth: 1, parentId: 'T0', goal: '失败的第二项', status: 'failed', type: 'executor', model: 'deepseek-v4-flash' },
+        { id: 'T0.3', path: 'T0.3', depth: 1, parentId: 'T0', goal: '执行中的第三项', status: 'running', type: 'executor', model: 'deepseek-v4-flash' },
+        { id: 'T0.4', path: 'T0.4', depth: 1, parentId: 'T0', goal: '待执行的第四项', status: 'pending', type: 'compute', model: null },
+        { id: 'T0.5', path: 'T0.5', depth: 1, parentId: 'T0', goal: '已验收的第五项', status: 'accepted', type: 'executor', model: 'deepseek-v4-flash' }
+      ]
+    }, {
+      id: 'task-hover-2', status: 'succeeded', goal: '历史任务', createdAt: '2025-12-31T00:00:00.000Z',
+      progress: { done: 1, total: 1 },
+      nodes: [{ id: 'T0.9', path: 'T0.9', depth: 1, parentId: 'T0', goal: '历史子任务', status: 'accepted', type: 'executor', model: 'deepseek-v4-flash' }]
+    }]
+  }
+}
+
+test('client: 右侧 Session 悬停卡片渲染子任务概要（进度/排序/截断/无内部术语）', async (t) => {
+  const { slots, hooks } = loadBundle(t)
+  const hover = slots.find((s) => s.o.id === 'cortex-subtasks')
+  assert.ok(hover, '悬停概要槽已注册')
+  // 捕获请求 URL，确认走轻量 summary 视图而非完整 /api/tasks 负载
+  let requested = null
+  globalThis.fetch = async (url) => {
+    requested = String(url)
+    return { ok: true, json: async () => hoverPayload() }
+  }
+  const rerender = () => render(hover.c, { sessionId: 's-hover', baseUrl: 'http://127.0.0.1:8788' }, hooks)
+  let tree = rerender()
+  await new Promise((r) => setTimeout(r, 5))
+  tree = rerender()
+  const joined = flat(tree)
+  assert.ok(String(requested).includes('/api/tasks?session=s-hover&view=summary&limit=3'), '请求轻量 view=summary 接口，实际：' + requested)
+  assert.ok(capturedCss.includes('max-height:150px'), '悬停卡片概要应限制整体高度')
+  assert.ok(capturedCss.includes('.cxh{') && capturedCss.includes('overflow:hidden'), '超出内容应被裁掉/省略')
+  assert.ok(joined.includes('子任务'), '含分区标题')
+  assert.ok(joined.includes('悬停概要任务'), '含当前任务目标')
+  assert.ok(joined.includes('2/5 完成'), '含完成进度（done/total）')
+  // 排序：running → failed → pending 优先展示；complete/accepted 被截断到“另有”
+  const rows = all(tree, (el) => el.props.className === 'cxh-row')
+  assert.equal(rows.length, 3, '最多展示 3 行子任务')
+  assert.ok(flat(rows[0]).includes('执行中的第三项'), '进行中优先')
+  assert.ok(flat(rows[1]).includes('失败的第二项'), '失败次之')
+  assert.ok(flat(rows[2]).includes('待执行的第四项'), '待执行再次之')
+  assert.ok(joined.includes('另有 2 个子任务'), '超出数量提示')
+  assert.ok(joined.includes('T0.3 · 执行中'), '子任务行含路径与本地化状态')
+  assert.ok(!joined.includes('"nodes"') && !joined.includes('{'), '不泄漏原始 JSON')
+  for (const banned of ['MoSCoW', 'Eisenhower', 'WSJF', 'Gate2', 'RASCI', 'pending', 'accepted']) {
+    assert.ok(!joined.includes(banned), '不出现内部术语/原始状态枚举：' + banned)
+  }
+  // 进度条可访问语义
+  const bar = find(tree, (el) => el.props.role === 'progressbar')
+  assert.ok(bar, '含进度条')
+  assert.equal(bar.props['aria-valuemax'], 5)
+  assert.equal(bar.props['aria-valuenow'], 2)
+})
+
+test('client: 悬停概要异常与空态静默（无任务/请求失败返回 null，不挤占官方卡片）', async (t) => {
+  const empty = loadBundle(t)
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, tasks: [] }) })
+  let rerender = () => render(empty.slots.find((s) => s.o.id === 'cortex-subtasks').c, { sessionId: 's-empty', baseUrl: 'http://127.0.0.1:8788' }, empty.hooks)
+  rerender()
+  await new Promise((r) => setTimeout(r, 5))
+  assert.equal(rerender(), null, '无任务时返回 null')
+
+  const failed = loadBundle(t)
+  globalThis.fetch = async () => { throw new Error('offline') }
+  const hover = failed.slots.find((s) => s.o.id === 'cortex-subtasks')
+  rerender = () => render(hover.c, { sessionId: 's-fail', baseUrl: 'http://127.0.0.1:8788' }, failed.hooks)
+  rerender()
+  await new Promise((r) => setTimeout(r, 5))
+  assert.equal(rerender(), null, '请求失败且无缓存时返回 null（不抛错、不显示错误）')
+})
+
+test('client: 悬停概要文案跟随英文词典', async (t) => {
+  const en = {
+    'hover.title': 'Subtasks', 'hover.aria': 'Cortex subtask summary',
+    'hover.progress': '{done}/{total} done', 'hover.more': '{n} more subtask(s)',
+    'status.running': 'running', 'status.failed': 'failed', 'status.pending': 'pending'
+  }
+  const { slots, hooks } = loadBundle(t, { bind: () => (key) => en[key] ?? key })
+  globalThis.fetch = async () => ({ ok: true, json: async () => hoverPayload() })
+  const hover = slots.find((s) => s.o.id === 'cortex-subtasks')
+  const rerender = () => render(hover.c, { sessionId: 's-en', baseUrl: 'http://127.0.0.1:8788' }, hooks)
+  rerender()
+  await new Promise((r) => setTimeout(r, 5))
+  const joined = flat(rerender())
+  assert.ok(joined.includes('Subtasks'), '英文标题生效')
+  assert.ok(joined.includes('2/5 done'), '英文进度生效')
+  assert.ok(joined.includes('2 more subtask(s)'), '英文超出提示生效')
+})
+
+test('client: 右侧会话面板渲染子任务分区（官方 row 标记/进度/内部滚动/收起展开）', async (t) => {
+  const { slots, hooks } = loadBundle(t)
+  const section = slots.find((s) => s.o.id === 'cortex-subtasks-panel')
+  assert.ok(section, '会话面板分区已注册')
+  const p = hoverPayload()
+  // 增补第 6 个子任务（运行中）→ 面板列出全部子任务，由列表自身滚动查看
+  p.tasks[0].nodes.push({ id: 'T0.6', path: 'T0.6', depth: 1, parentId: 'T0', goal: '新开始的第六项', status: 'running', type: 'executor', model: 'deepseek-v4-flash' })
+  globalThis.fetch = async () => ({ ok: true, json: async () => p })
+  const props = { sessionId: 's-panel', baseUrl: 'http://127.0.0.1:8788', presentation: 'docked', dismissOverlay: () => {} }
+  const rerender = () => render(section.c, props, hooks)
+  let tree = rerender()
+  await new Promise((r) => setTimeout(r, 5))
+  tree = rerender()
+  const joined = flat(tree)
+  assert.ok(joined.includes('悬停概要任务'), '面板显示当前任务目标')
+  assert.ok(joined.includes('2/6 完成'), '面板显示 done/total 进度')
+  const rows = all(tree, (el) => el.props['data-session-panel-row'] !== undefined)
+  assert.equal(rows.length, 6, '面板列出全部子任务（不截断，靠列表滚动）')
+  assert.ok(rows.every((el) => el.props.role === 'listitem'), '子任务行有列表语义')
+  assert.ok(flat(rows[0]).includes('新开始的第六项') || flat(rows[0]).includes('执行中的第三项'), '运行中子任务优先展示')
+  assert.ok(!joined.includes('另有 1 个子任务'), '面板不再用省略数量截断子任务')
+  assert.ok(joined.includes('T0.1'), '行内 detail 含子任务路径')
+  const content = find(tree, (el) => el.props['data-row-part'] === 'content')
+  assert.ok(content, '使用官方会话面板 data-row-part 标记')
+  const trailing = all(tree, (el) => el.props['data-row-part'] === 'trailing')
+  assert.equal(trailing.length, 6, '每行尾部为本地化状态')
+  assert.ok(flat(trailing[0]).includes('执行中') || flat(trailing[0]).includes('失败'), '状态已本地化')
+  const bar = find(tree, (el) => el.props.role === 'progressbar')
+  assert.ok(bar, '面板含进度条')
+  assert.equal(bar.props['aria-valuemax'], 6)
+  assert.equal(bar.props['aria-valuenow'], 2)
+  assert.ok(!joined.includes('{'), '不泄漏原始 JSON')
+  // 样式：列表限高可滚动（不是按行数截断）
+  assert.ok(capturedCss.includes('overflow-y:auto'), '子任务列表应可纵向滚动')
+  assert.ok(capturedCss.includes('max-height:240px'), '子任务列表应限制高度')
+  assert.ok(capturedCss.includes('--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2)'), '滚动条复用官方 token 并匹配面板表面')
+  // 子任务区域内部收起/展开：收起隐藏列表，进度与目标仍保留；再次展开恢复全部行
+  const toggle = find(tree, (el) => el.props.className === 'cxp-toggle')
+  assert.ok(toggle, '存在收起/展开按钮')
+  assert.equal(toggle.props['aria-expanded'], true, '默认展开')
+  assert.equal(toggle.props['aria-label'], '收起', '展开态按钮无障碍标签为收起')
+  assert.ok(!flat(toggle).includes('收起') && !flat(toggle).includes('展开'), '按钮不显示可见文字')
+  assert.ok(find(toggle, (el) => el.type === 'svg'), '按钮为图标形制')
+  toggle.props.onClick()
+  tree = rerender()
+  assert.equal(all(tree, (el) => el.props['data-session-panel-row'] !== undefined).length, 0, '收起后隐藏子任务列表')
+  assert.ok(flat(tree).includes('2/6 完成'), '收起后仍显示任务进度')
+  const toggle2 = find(tree, (el) => el.props.className === 'cxp-toggle')
+  assert.equal(toggle2.props['aria-expanded'], false, '收起态 aria-expanded=false')
+  assert.equal(toggle2.props['aria-label'], '展开', '收起态按钮无障碍标签为展开')
+  assert.ok(!flat(toggle2).includes('展开'), '收起态按钮同样不显示可见文字')
+  toggle2.props.onClick()
+  tree = rerender()
+  assert.equal(all(tree, (el) => el.props['data-session-panel-row'] !== undefined).length, 6, '再次展开恢复全部子任务')
 })
 
 function payload() {

@@ -168,6 +168,7 @@ window.__ModuleLoader__.load({
       'status.human_review': { zh: '人工审核', en: 'human review' }, 'status.cancelled': { zh: '已取消', en: 'cancelled' },
       // 部门模式：生效的治理冻结（等人工/主模型解除否决，非普通失败）
       'status.blocked_by_veto': { zh: '已否决待确认', en: 'vetoed, pending' },
+      'status.conflict': { zh: '冲突待裁决', en: 'conflict' },
       'status.other': { zh: '其它', en: 'other' },
       // 视图与筛选
       'view.cards': { zh: '卡片', en: 'Cards' }, 'view.kanban': { zh: '看板', en: 'Board' },
@@ -245,6 +246,11 @@ window.__ModuleLoader__.load({
       'err.action': { zh: '待办操作失败：', en: 'To-do action failed: ' },
       'confirm.delete': { zh: '删除任务 {id} 及其节点/执行记录？', en: 'Delete task {id} with its nodes/attempts?' },
       'hint.clickToggle': { zh: '点击展开 / 收起', en: 'Click to expand / collapse' },
+      // 右侧 Session 悬停卡片（官方 sidebar.session.row.hover）里的子任务概要
+      'hover.title': { zh: '子任务', en: 'Subtasks' },
+      'hover.aria': { zh: 'Cortex 子任务概要', en: 'Cortex subtask summary' },
+      'hover.progress': { zh: '{done}/{total} 完成', en: '{done}/{total} done' },
+      'hover.more': { zh: '另有 {n} 个子任务', en: '{n} more subtask(s)' },
       'label.legend': { zh: '状态色', en: 'Status colours' },
       'label.unassigned': { zh: '未归属', en: 'unassigned' }
     }
@@ -402,13 +408,82 @@ window.__ModuleLoader__.load({
       document.head.appendChild(el)
     }
 
+    // ── 官方 Session 悬停卡片（右侧）的 Cortex 子任务概要样式 ──
+    // 为什么独立：不能复用带 padding/height:100%/背景的 .cx 根类（会把官方卡片撑坏）；
+    // 颜色只用官方 hovercard 语义 token（该表面亮暗主题下均保持深色），排版对齐官方 schedule/forge hover 行。
+    var HOVER_CSS = [
+      // 悬停卡片限高：任务/子任务标题都单行省略，最多 3 行 +「另有 N 个」；超出部分裁掉，避免把官方卡片撑高。
+      '.cxh{display:flex;flex-direction:column;gap:8px;min-width:0;max-height:150px;overflow:hidden;color:var(--dsw-alias-hovercard-label-primary);font-size:12px;line-height:16px}',
+      '.cxh *{box-sizing:border-box}',
+      '.cxh-head{display:flex;align-items:baseline;gap:8px;min-width:0}',
+      '.cxh-label{flex:none;font-weight:600;color:var(--dsw-alias-hovercard-label-secondary)}',
+      '.cxh-progress{flex:none;margin-left:auto;color:var(--dsw-alias-hovercard-label-tertiary);font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.cxh-task{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-hovercard-label-primary)}',
+      '.cxh-bar{height:2px;border-radius:2px;overflow:hidden;background:color-mix(in srgb, var(--dsw-alias-hovercard-label-tertiary) 35%, transparent)}',
+      '.cxh-bar>span{display:block;height:100%;border-radius:2px;background:var(--dsw-alias-hovercard-state-done)}',
+      '.cxh-list{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}',
+      '.cxh-row{display:flex;align-items:flex-start;gap:8px;min-width:0}',
+      '.cxh-dot{flex:none;width:6px;height:6px;margin-top:5px;border-radius:50%;background:var(--dsw-alias-hovercard-label-tertiary)}',
+      '.cxh-dot[data-tone="done"]{background:var(--dsw-alias-hovercard-state-done)}',
+      '.cxh-dot[data-tone="running"]{background:var(--dsw-alias-hovercard-label-primary)}',
+      '.cxh-dot[data-tone="error"]{background:var(--dsw-alias-hovercard-state-error)}',
+      '.cxh-dot[data-tone="waiting"]{background:var(--dsw-alias-hovercard-label-secondary)}',
+      '.cxh-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}',
+      '.cxh-goal{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-hovercard-label-primary)}',
+      '.cxh-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-hovercard-label-secondary)}',
+      '.cxh-more{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-hovercard-label-tertiary)}'
+    ].join('')
+    /** 注入悬停卡片概要样式（幂等；仅浏览器环境；独立 key 不影响任务面板样式）。 */
+    function ensureHoverCss() {
+      if (typeof document === 'undefined' || document.querySelector('style[data-cortex-hover]') !== null) return
+      var el = document.createElement('style')
+      el.setAttribute('data-cortex-hover', '')
+      el.textContent = HOVER_CSS
+      document.head.appendChild(el)
+    }
+
+    // ── 会话界面右侧「会话面板」（官方 conversation.session.panel.section）子任务分区样式 ──
+    // 面板是正常主题表面（不是 hovercard 深色面）：全部用主题 token；行内结构复用官方
+    // data-session-panel-row / data-row-part 标记，排版由官方面板样式表统一负责。
+    var PANEL_CSS = [
+      '.cxp{display:flex;flex-direction:column;gap:8px;min-width:0;padding:2px 0 4px;color:var(--dsw-alias-label-primary);font-size:var(--dsh-content-font-size-secondary,13px);line-height:20px}',
+      '.cxp *{box-sizing:border-box}',
+      '.cxp-head{display:flex;align-items:center;gap:8px;min-width:0;padding:0 6px}',
+      '.cxp-progress{flex:none;margin-left:auto;color:var(--dsw-alias-label-tertiary);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.cxp-goal{flex:1;min-width:0;color:var(--dsw-alias-label-primary);font-weight:500;line-height:18px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
+      '.cxp-toggle{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:-2px 0;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}',
+      '.cxp-toggle:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.cxp-toggle:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-alias-state-business-primary);outline-offset:1px}',
+      '.cxp-toggle svg{display:block;transition:transform 120ms ease}',
+      '@media (prefers-reduced-motion: reduce){.cxp-toggle svg{transition:none}}',
+      '.cxp-bar{height:3px;border-radius:2px;overflow:hidden;background:var(--dsw-alias-interactive-bg-hover);margin:0 6px}',
+      '.cxp-bar>span{display:block;height:100%;border-radius:2px;background:var(--dsw-alias-state-business-primary)}',
+      // 子任务较多时列表自身滚动：复用官方滚动条（global scrollbar.css 的 5px 圆角 token 路径），
+      // 在面板表面重绑 l2 档 thumb/hover 颜色，与官方会话面板其余滚动区域一致。
+      '.cxp-list{display:flex;flex-direction:column;gap:2px;min-width:0;max-height:240px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);padding-right:2px}',
+      '.cxp-dot{display:block;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-idle-primary)}',
+      '.cxp-dot[data-tone="done"]{background:var(--dsw-alias-state-success-primary)}',
+      '.cxp-dot[data-tone="running"]{background:var(--dsw-alias-state-business-primary)}',
+      '.cxp-dot[data-tone="error"]{background:var(--dsw-alias-state-error-primary)}',
+      '.cxp-dot[data-tone="waiting"]{background:var(--dsw-alias-state-warn-primary)}',
+      '.cxp-status{font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}'
+    ].join('')
+    /** 注入会话面板子任务样式（幂等；仅浏览器环境；独立 key 不影响悬停卡片样式）。 */
+    function ensurePanelCss() {
+      if (typeof document === 'undefined' || document.querySelector('style[data-cortex-panel]') !== null) return
+      var el = document.createElement('style')
+      el.setAttribute('data-cortex-panel', '')
+      el.textContent = PANEL_CSS
+      document.head.appendChild(el)
+    }
+
     /** 节点/任务状态 → 词表键（未知回退原值）。颜色由 cx-<status> 类提供（见 TASK_CSS）。 */
     var STATUS_KEY = {
       planning: 'status.planning', pending: 'status.pending', running: 'status.running', review: 'status.review',
       complete: 'status.complete', accepted: 'status.accepted', succeeded: 'status.succeeded', failed: 'status.failed',
       replaced: 'status.replaced', decomposed: 'status.decomposed', human_review: 'status.human_review', cancelled: 'status.cancelled',
       // 部门模式：生效的治理冻结（等人工/主模型解除否决，非普通失败）
-      blocked_by_veto: 'status.blocked_by_veto'
+      blocked_by_veto: 'status.blocked_by_veto', conflict: 'status.conflict'
     }
 
     /** 看板列（列键 → 归入的节点状态 → 列名词表键）。 */
@@ -1110,6 +1185,235 @@ window.__ModuleLoader__.load({
       ] })
     }
 
+    // ─────────────────────────────────────────────────────────────────────────────
+    // 右侧 Session 悬停卡片（官方 sidebar.session.row.hover）：Cortex 子任务概要
+    // 只读轻量：复用官方槽位与 hovercard 主题 token；卡片关闭即卸载，不留定时器。
+    // ─────────────────────────────────────────────────────────────────────────────
+    var HOVER_SUMMARY_LIMIT = 3
+    var HOVER_CACHE_TTL_MS = 5000
+    // key = baseUrl|sessionId → { data, at, promise }：同会话并发挂载共享一次请求，过期先显示再刷新。
+    var subtaskSummaryCache = new Map()
+    var HOVER_STATUS_ORDER = ['running', 'review', 'conflict', 'human_review', 'blocked_by_veto', 'failed', 'pending', 'planning', 'decomposed', 'complete', 'accepted', 'replaced', 'cancelled']
+
+    /** 状态 → 悬停卡片圆点色调（语义文字同时存在，不单靠颜色）。 */
+    function hoverTone(status) {
+      var s = String(status == null ? '' : status)
+      if (s === 'failed' || s === 'blocked_by_veto') return 'error'
+      if (s === 'complete' || s === 'accepted' || s === 'succeeded') return 'done'
+      if (s === 'running' || s === 'review') return 'running'
+      if (s === 'pending' || s === 'planning' || s === 'decomposed' || s === 'conflict' || s === 'human_review') return 'waiting'
+      return 'idle'
+    }
+    function hoverRank(status) {
+      var i = HOVER_STATUS_ORDER.indexOf(String(status == null ? '' : status))
+      return i < 0 ? HOVER_STATUS_ORDER.length : i
+    }
+    /** 多任务时优先展示进行中/待复核任务，其次含子任务的最新任务，最后最新任务。 */
+    function pickHoverTask(tasks) {
+      var list = Array.isArray(tasks) ? tasks : []
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && (list[i].status === 'running' || list[i].status === 'review')) return list[i]
+      }
+      for (var j = 0; j < list.length; j++) {
+        if (list[j] && Array.isArray(list[j].nodes) && list[j].nodes.length > 0) return list[j]
+      }
+      return list[0] || null
+    }
+    /**
+     * 读取子任务概要（轻量 view=summary 接口）。
+     * 分支：新鲜缓存直接复用；进行中的请求去重；失败保留旧缓存且不抛出未处理拒绝，由组件静默隐藏。
+     */
+    function loadSubtaskSummary(baseUrl, sessionId) {
+      var key = String(baseUrl || '') + '|' + String(sessionId || '')
+      var now = Date.now()
+      var hit = subtaskSummaryCache.get(key)
+      if (hit && hit.data && now - hit.at < HOVER_CACHE_TTL_MS) return Promise.resolve(hit.data)
+      if (hit && hit.promise) return hit.promise
+      var url = String(baseUrl || '') + '/api/tasks?session=' + encodeURIComponent(String(sessionId)) + '&view=summary&limit=' + HOVER_SUMMARY_LIMIT
+      var promise = fetch(url)
+        .then(function (r) {
+          if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status))
+          return r.json()
+        })
+        .then(function (d) {
+          if (!d || d.ok === false || !Array.isArray(d.tasks)) throw new Error((d && d.error) || 'invalid summary payload')
+          var entry = subtaskSummaryCache.get(key) || {}
+          entry.data = d
+          entry.at = Date.now()
+          entry.promise = null
+          subtaskSummaryCache.set(key, entry)
+          return d
+        })
+        .catch(function (err) {
+          var entry = subtaskSummaryCache.get(key)
+          if (entry) { entry.promise = null; subtaskSummaryCache.set(key, entry) }
+          throw err
+        })
+      var entry = hit || {}
+      entry.promise = promise
+      subtaskSummaryCache.set(key, entry)
+      return promise
+    }
+    /** 官方 sidebar.session.row.hover 槽组件：悬停卡片内的 Cortex 子任务概要。 */
+    function SessionSubtaskHover(props) {
+      var sessionId = props && props.sessionId
+      var baseUrl = (props && props.baseUrl) || cortexUiOrigin()
+      var currentKey = sessionId ? String(baseUrl) + '|' + String(sessionId) : ''
+      var snapS = useState({ key: '', data: null })
+      var snap = snapS[0]
+      var setSnap = snapS[1]
+      var seq = useRef(0)
+      var data = snap.key === currentKey ? snap.data : null
+      useEffect(function () { ensureHoverCss() }, [])
+      useEffect(function () {
+        if (!sessionId) return
+        var key = String(baseUrl) + '|' + String(sessionId)
+        var my = ++seq.current
+        var cached = subtaskSummaryCache.get(key)
+        // 分支：有旧缓存先展示（避免卡片高度抖动），再按 TTL 决定是否刷新；无缓存时保持空直到首包到达。
+        if (cached && cached.data) setSnap({ key: key, data: cached.data })
+        loadSubtaskSummary(baseUrl, sessionId).then(function (d) {
+          if (my !== seq.current) return // 卡片已关闭/切换会话：丢弃迟到响应
+          setSnap({ key: key, data: d })
+        }, function () {
+          // 请求失败保留旧缓存；无缓存则不渲染（不挤占官方卡片）
+        })
+        return function () { seq.current += 1 }
+      }, [sessionId, baseUrl])
+      if (!data || !Array.isArray(data.tasks) || data.tasks.length === 0) return null
+      var task = pickHoverTask(data.tasks)
+      if (!task) return null
+      var nodes = Array.isArray(task.nodes) ? task.nodes.slice() : []
+      nodes.sort(function (a, b) {
+        var d = hoverRank(a && a.status) - hoverRank(b && b.status)
+        if (d !== 0) return d
+        return String((a && (a.path || a.id)) || '').localeCompare(String((b && (b.path || b.id)) || ''))
+      })
+      var total = nodes.length
+      var done = nodes.filter(function (n) { return n && (n.status === 'complete' || n.status === 'accepted') }).length
+      var shown = nodes.slice(0, HOVER_SUMMARY_LIMIT)
+      var omitted = total - shown.length
+      var progressText = total > 0 ? t('hover.progress', { done: done, total: total }) : statusZh(task.status)
+      return jsx('div', { className: 'cxh', role: 'group', 'aria-label': t('hover.aria'), children: [
+        jsx('div', { className: 'cxh-head', children: [
+          jsx('span', { className: 'cxh-label', children: t('hover.title') }),
+          jsx('span', { className: 'cxh-progress', children: progressText })
+        ] }),
+        task.goal ? jsx('div', { className: 'cxh-task', title: task.goal, children: task.goal }) : null,
+        total > 0 ? jsx('div', {
+          className: 'cxh-bar', role: 'progressbar', 'aria-label': progressText,
+          'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': done,
+          children: jsx('span', { style: { width: Math.round((done / total) * 100) + '%' } })
+        }) : null,
+        total > 0 ? jsx('ul', { className: 'cxh-list', children: shown.map(function (n) {
+          var id = String(n && (n.id || n.path) || '')
+          var goal = (n && n.goal) || (n && n.path) || id
+          var meta = [(n && (n.path || n.id)) || '', statusZh(n && n.status)].filter(Boolean).join(' · ')
+          return jsx('li', { key: id, className: 'cxh-row', children: [
+            jsx('span', { className: 'cxh-dot', 'data-tone': hoverTone(n && n.status), 'aria-hidden': 'true' }),
+            jsx('span', { className: 'cxh-body', children: [
+              jsx('span', { className: 'cxh-goal', title: goal, children: goal }),
+              jsx('span', { className: 'cxh-meta', children: meta })
+            ] })
+          ] })
+        }) }) : null,
+        omitted > 0 ? jsx('div', { className: 'cxh-more', children: t('hover.more', { n: omitted }) }) : null
+      ] })
+    }
+
+    /**
+     * 官方会话面板（右侧「会话面板」）的 Cortex 子任务分区。
+     * 使用官方 data-session-panel-row 标记复用面板行外观；组件仅在面板展示时挂载，
+     * 10s 轮询刷新任务进度，卸载即清理（无后台定时器）。无任务/失败时返回 null，官方隐藏该分区。
+     */
+    function SessionPanelSubtasks(props) {
+      var sessionId = props && props.sessionId
+      var baseUrl = (props && props.baseUrl) || cortexUiOrigin()
+      var currentKey = sessionId ? String(baseUrl) + '|' + String(sessionId) : ''
+      var snapS = useState({ key: '', data: null })
+      var snap = snapS[0]
+      var setSnap = snapS[1]
+      // 子任务区域内部展开/收起（与官方分区标题的折叠相互独立，互不覆盖）
+      var openS = useState(true)
+      var expanded = openS[0]
+      var setExpanded = openS[1]
+      var seq = useRef(0)
+      var data = snap.key === currentKey ? snap.data : null
+      useEffect(function () { ensurePanelCss() }, [])
+      useEffect(function () {
+        if (!sessionId) return
+        var key = String(baseUrl) + '|' + String(sessionId)
+        var my = ++seq.current
+        var cached = subtaskSummaryCache.get(key)
+        if (cached && cached.data) setSnap({ key: key, data: cached.data })
+        function refresh() {
+          loadSubtaskSummary(baseUrl, sessionId).then(function (d) {
+            if (my !== seq.current) return
+            setSnap({ key: key, data: d })
+          }, function () {
+            // 失败保留旧缓存；无缓存保持空（官方面板隐藏该分区）
+          })
+        }
+        refresh()
+        var timer = setInterval(refresh, 10000)
+        return function () { seq.current += 1; clearInterval(timer) }
+      }, [sessionId, baseUrl])
+      if (!data || !Array.isArray(data.tasks) || data.tasks.length === 0) return null
+      var task = pickHoverTask(data.tasks)
+      if (!task) return null
+      var nodes = Array.isArray(task.nodes) ? task.nodes.slice() : []
+      nodes.sort(function (a, b) {
+        var d = hoverRank(a && a.status) - hoverRank(b && b.status)
+        if (d !== 0) return d
+        return String((a && (a.path || a.id)) || '').localeCompare(String((b && (b.path || b.id)) || ''))
+      })
+      var total = nodes.length
+      var done = nodes.filter(function (n) { return n && (n.status === 'complete' || n.status === 'accepted') }).length
+      var progressText = total > 0 ? t('hover.progress', { done: done, total: total }) : statusZh(task.status)
+      return jsx('div', { className: 'cxp', role: 'group', 'aria-label': t('hover.aria'), children: [
+        jsx('div', { className: 'cxp-head', children: [
+          jsx('span', { className: 'cxp-goal', title: task.goal || task.id || '', children: task.goal || task.id || '' }),
+          jsx('span', { className: 'cxp-progress', children: progressText }),
+          // 分支：仅在有子任务时提供区域收起/展开；收起隐藏列表，任务目标与进度保持可见。
+          total > 0 ? jsx('button', {
+            type: 'button', className: 'cxp-toggle', 'aria-expanded': expanded,
+            'aria-label': expanded ? t('btn.collapse') : t('btn.expand'),
+            title: expanded ? t('btn.collapse') : t('btn.expand'),
+            onClick: function () { setExpanded(!expanded) },
+            // 纯图标按钮（可见区域不显示文字）；chevron 展开时旋转 90° 向下。
+            children: jsx('svg', {
+              width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
+              stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+              'aria-hidden': 'true', style: { transform: expanded ? 'rotate(90deg)' : 'none' },
+              children: jsx('path', { d: 'M6 3.5L10.5 8 6 12.5' })
+            })
+          }) : null
+        ] }),
+        total > 0 ? jsx('div', {
+          className: 'cxp-bar', role: 'progressbar', 'aria-label': progressText,
+          'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': done,
+          children: jsx('span', { style: { width: Math.round((done / total) * 100) + '%' } })
+        }) : null,
+        total > 0 && expanded ? jsx('div', { className: 'cxp-list', role: 'list', tabIndex: 0, 'aria-label': t('hover.title'), children: nodes.map(function (n) {
+          var id = String(n && (n.id || n.path) || '')
+          var goal = (n && n.goal) || (n && n.path) || id
+          return jsx('div', {
+            key: id, className: 'cxp-row', role: 'listitem', 'data-session-panel-row': '',
+            children: [
+              jsx('span', { 'data-row-part': 'body', children: [
+                jsx('span', { 'data-row-part': 'icon', 'aria-hidden': 'true', children: jsx('span', { className: 'cxp-dot', 'data-tone': hoverTone(n && n.status) }) }),
+                jsx('span', { 'data-row-part': 'lines', children: [
+                  jsx('span', { 'data-row-part': 'content', title: goal, children: goal }),
+                  jsx('span', { 'data-row-part': 'detail', children: (n && (n.path || n.id)) || '' })
+                ] })
+              ] }),
+              jsx('span', { 'data-row-part': 'trailing', className: 'cxp-status', children: statusZh(n && n.status) })
+            ]
+          })
+        }) }) : null
+      ] })
+    }
+
     /** 会话「任务」面板主体（卡片/看板/甘特 + 部门模式追加"部门"视图；节点详情抽屉）。 */
     function TasksView(props) {
       var sessionId = props.sessionId
@@ -1298,6 +1602,25 @@ window.__ModuleLoader__.load({
           baseUrl: cortexUiOrigin()
         })
       }, TasksView))
+      // 官方 Session 行悬停卡片（右侧）的 Cortex 子任务概要：复用官方槽位/卡片生命周期，
+      // 不新增浮层；无任务时组件返回 null，官方卡片其余内容不受影响。
+      ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register({
+        name: 'sidebar.session.row.hover',
+        id: 'cortex-subtasks',
+        order: 30, // 官方 schedule.tasks(10)、forge(20) 之后
+        locale: 'cortex',
+        inject: () => ({ baseUrl: cortexUiOrigin() })
+      }, SessionSubtaskHover))
+      // 官方会话面板（右侧「会话面板」）子任务分区：复用 conversation.session.panel.section，
+      // 由官方负责分区展开/收起、拖拽排序、停靠/浮层与主题；无任务时组件返回 null 自动隐藏分区。
+      ctx.slots.inject('conversation.session.panel.section', () => ctx.slots.register({
+        name: 'conversation.session.panel.section',
+        id: 'cortex-subtasks-panel',
+        order: 150, // 环境(0) / 变更请求(100) 之后，子智能体(200) 之前
+        label: () => t('hover.title'),
+        locale: 'cortex',
+        inject: (sessionId) => ({ sessionId, baseUrl: cortexUiOrigin() })
+      }, SessionPanelSubtasks))
     }
 
     exports.apply = apply

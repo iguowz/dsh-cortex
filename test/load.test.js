@@ -706,6 +706,45 @@ test('cortex_probe approve 工具层：等待批准链真正执行（防"未决 
   const subs = await tool('cortex_probe').execute({ action: 'subscriptions' }, { agent: parent, signal: new AbortController().signal })
   assert.ok(subs.subscriptions.length > 0, '订阅矩阵可查')
 })
+
+test('cortex_probe 工具结果渲染：多行数组归一为字符串 text（防 DeepSeek 422 invalid type: sequence）', async () => {
+  const stateDir = mkTmpDir('cortex-probe-render-')
+  const mod = await import(PLUGIN_URL)
+  const ctx = makeMockCtx(stateDir)
+  await mod.apply(ctx, { stateDir, uiEnabled: false, settleIntervalMs: 0, watchdogTickMs: 0 })
+  const tool = (name) => ctx._tools.find((t) => t.name === name)
+  const parent = { session: { id: 'session-render', header: {} }, options: {} }
+
+  // 真实工具链：list 分支渲染传入多行数组，产出必须是字符串而非数组（宿主会原样持久化 text）
+  const listed = await tool('cortex_probe').execute({ action: 'list' }, { agent: parent, signal: new AbortController().signal })
+  const listBlocks = tool('cortex_probe').output.render({ action: 'list' }, listed)
+  assert.equal(listBlocks.length, 1)
+  assert.equal(listBlocks[0].type, 'text')
+  assert.equal(typeof listBlocks[0].text, 'string', 'list 渲染 text 必须是字符串')
+  assert.ok(listBlocks[0].text.includes('组织模式'), '多行内容应保留并以换行拼接')
+
+  // 复现原始故障分支：interactions 回执的 lines 数组此前被直接透传为 text:[...]，导致上游 422
+  const interactionsBlocks = tool('cortex_probe').output.render({ action: 'interactions' }, {
+    ok: true,
+    action: 'interactions',
+    needsUser: true,
+    open: 1,
+    byPriority: { P1: 1, P2: 0 },
+    interactions: [{
+      id: 'itx-render-1',
+      priority: 'P1',
+      kindLabel: '关键操作待批',
+      question: '是否批准「启用部门治理模式」？',
+      options: [{ label: '批准并执行' }, { label: '驳回' }],
+      suggestedAction: 'cortex_probe action:"approve" request_id:"req-1"'
+    }]
+  })
+  assert.equal(interactionsBlocks.length, 1)
+  assert.equal(interactionsBlocks[0].type, 'text')
+  assert.equal(typeof interactionsBlocks[0].text, 'string', 'interactions 渲染 text 必须是字符串')
+  assert.ok(interactionsBlocks[0].text.includes('需人工回答 1 项'))
+  assert.ok(interactionsBlocks[0].text.includes('是否批准「启用部门治理模式」？'))
+})
 test('L0 能力库要素（cortex_l0 工具 / CLI l0 / 页面 tab+API / reset 清单）', async () => {
   const stateDir = mkTmpDir('cortex-l0-e2e-')
   const mod = await import(PLUGIN_URL)

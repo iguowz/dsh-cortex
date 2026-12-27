@@ -942,7 +942,7 @@ test('watchdog #126: 客户端 bundle 自包含形制（id=dsh-cortex/无相对 
     throw new Error(`unexpected require: ${spec}`)
   })
   assert.deepEqual(exps.inject, ['slots', 'locale'], '依赖 slots + locale（会话「任务」tab 的 i18n 标签）')
-  // 双槽注册（侧边栏 foot 动作 + 设置弹窗 section 页——互不影响的并列注册）+ 会话「任务」tab（conversation.view）
+  // 槽注册（侧边栏 foot 动作 + 设置页 + 会话「任务」tab + 官方 Session 悬停卡片 + 官方会话面板分区）
   const optsList = []
   const comps = {}
   const dicts = []
@@ -956,7 +956,7 @@ test('watchdog #126: 客户端 bundle 自包含形制（id=dsh-cortex/无相对 
     // 用于校验 bundle 在**词典未覆盖**时回退中文而非把键名显示给用户
     locale: { register: (id, d) => { dicts.push({ id: id, d: d }) }, bind: () => (k) => k }
   })
-  assert.equal(optsList.length, 3, '注册三个槽（sidebar.footer.action + settings.section + conversation.view）')
+  assert.equal(optsList.length, 5, '注册五个槽（sidebar.footer.action + settings.section + conversation.view + sidebar.session.row.hover + conversation.session.panel.section）')
   // 词典注册：单一来源 L10N → zh/en 两套完整词典（key 集合一致，防止"注册的键"与"用到的键"漂移）
   const dict = dicts.find((x) => x.id === 'cortex')
   assert.ok(dict, 'locale 词典已注册（id=cortex）')
@@ -977,6 +977,23 @@ test('watchdog #126: 客户端 bundle 自包含形制（id=dsh-cortex/无相对 
   assert.equal(inj.sessionId, 's1', 'inject 透传会话 id')
   assert.ok(String(inj.baseUrl).startsWith('http://127.0.0.1:'), 'inject 注入控制台 baseUrl')
   assert.ok(comps['cortex-tasks'], '任务面板组件已注册')
+  // 官方 Session 行悬停卡片：右侧子任务概要（复用官方槽位，不新增浮层）
+  const hoverOpt = optsList.find((o) => o.id === 'cortex-subtasks')
+  assert.ok(hoverOpt, 'sidebar.session.row.hover 槽已注册（cortex-subtasks）')
+  assert.equal(hoverOpt.name, 'sidebar.session.row.hover', '复用官方 Session 悬停卡片槽')
+  assert.equal(hoverOpt.order, 30, '排在官方 schedule(10)/forge(20) 之后')
+  assert.ok(comps['cortex-subtasks'], '悬停卡片概要组件已注册')
+  assert.equal(typeof hoverOpt.inject, 'function', '悬停概要注入 baseUrl')
+  assert.ok(String(hoverOpt.inject().baseUrl).startsWith('http://127.0.0.1:'), '悬停概要 baseUrl 指向本地控制台')
+  // 官方右侧会话面板分区：子任务内容（conversation.session.panel.section）
+  const panelOpt = optsList.find((o) => o.id === 'cortex-subtasks-panel')
+  assert.ok(panelOpt, 'conversation.session.panel.section 槽已注册（cortex-subtasks-panel）')
+  assert.equal(panelOpt.name, 'conversation.session.panel.section', '复用官方右侧会话面板分区槽位')
+  assert.equal(panelOpt.order, 150, '位于环境/变更请求之后、子智能体之前')
+  assert.equal(panelOpt.label(), '子任务', '分区标题走词典回退中文')
+  assert.ok(comps['cortex-subtasks-panel'], '会话面板子任务组件已注册')
+  assert.equal(panelOpt.inject('s9').sessionId, 's9', '面板分区注入当前会话 id')
+  assert.ok(String(panelOpt.inject('s9').baseUrl).startsWith('http://127.0.0.1:'), '面板分区 baseUrl 指向本地控制台')
   const opt = optsList.find((o) => o.id === 'cortex-watchdog')
   const comp = comps['cortex-watchdog']
   assert.equal(opt.id, 'cortex-watchdog')
